@@ -1348,17 +1348,13 @@ class DirectDCPA2AWorkspace(DirectCPWorkspace):
         self.head_scatter_size = (
             self.world_size if head_scatter_size is None else head_scatter_size
         )
-        if not 1 <= self.head_scatter_size <= self.world_size:
+        # TODO: Extend the SM100 CuTe DSL kernel to support PCP+DCP
+        # where head_scatter_size differs from world_size.
+        # This requires validation on Blackwell GPUs.
+        if self.head_scatter_size <= 0 or self.world_size % self.head_scatter_size != 0:
             raise ValueError(
-                "Direct DCP A2A head scatter size must be in [1, world_size], "
-                f"got {self.head_scatter_size} for world size {self.world_size}"
+                "head_scatter_size must be a positive divisor of world_size"
             )
-        if self.world_size % self.head_scatter_size:
-            raise ValueError(
-                "Direct DCP A2A head scatter size must divide world size, "
-                f"got {self.head_scatter_size} for world size {self.world_size}"
-            )
-        self.dtype = dtype
 
         output_shape = (
             num_ubatches,
