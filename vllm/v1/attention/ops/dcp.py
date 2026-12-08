@@ -1301,12 +1301,17 @@ _A2A_SUPPORTED_DTYPES = (torch.float16, torch.bfloat16)
 
 
 def _use_cutedsl_direct_a2a(
-    world_size: int, heads_per_rank: int, head_dim: int, dtype: torch.dtype
+    world_size: int,
+    heads_per_rank: int,
+    head_dim: int,
+    dtype: torch.dtype,
+    head_scatter_size: int | None = None,
 ) -> bool:
     # The CuTe DSL kernels hold every source in registers (W <= 8), push one
     # LSE per thread (H / W <= 64) and cover MLA's 512-dim BF16 latent.
     return (
         dtype == torch.bfloat16
+        and (head_scatter_size is None or head_scatter_size == world_size)
         and 1 < world_size <= 8
         and 0 < heads_per_rank <= 64
         and head_dim == 512
@@ -1328,6 +1333,7 @@ class DirectDCPA2AWorkspace(DirectCPWorkspace):
         head_dim: int,
         dtype: torch.dtype = torch.bfloat16,
         num_ubatches: int = 1,
+        head_scatter_size: int | None = None,
     ) -> None:
         if dtype not in _A2A_SUPPORTED_DTYPES:
             raise ValueError(f"Direct DCP A2A does not support {dtype}")
@@ -1339,6 +1345,16 @@ class DirectDCPA2AWorkspace(DirectCPWorkspace):
         self.max_num_tokens = max_num_tokens
         self.heads_per_rank = heads_per_rank
         self.head_dim = head_dim
+        self.head_scatter_size = (
+            self.world_size if head_scatter_size is None else head_scatter_size
+        )
+        # TODO: Extend the SM100 CuTe DSL kernel to support PCP+DCP
+        # where head_scatter_size differs from world_size.
+        # This requires validation on Blackwell GPUs.
+        if self.head_scatter_size <= 0 or self.world_size % self.head_scatter_size != 0:
+            raise ValueError(
+                "head_scatter_size must be a positive divisor of world_size"
+            )
 
         output_shape = (
             num_ubatches,
@@ -1366,7 +1382,13 @@ class DirectDCPA2AWorkspace(DirectCPWorkspace):
         # Set on SM100 to select the CuTe DSL kernels (same buffers and
         # protocol, two launches instead of four): [W + 1] int32 per ubatch.
         self.cutedsl_counters: torch.Tensor | None = None
-        if _use_cutedsl_direct_a2a(self.world_size, heads_per_rank, head_dim, dtype):
+        if _use_cutedsl_direct_a2a(
+            self.world_size,
+            heads_per_rank,
+            head_dim,
+            dtype,
+            self.head_scatter_size,
+        ):
             self.cutedsl_counters = torch.zeros(
                 (num_ubatches, self.world_size + 1),
                 dtype=torch.int32,
@@ -1401,6 +1423,7 @@ class DirectDCPA2AWorkspace(DirectCPWorkspace):
             output,
             self.world_size,
             self.rank,
+            self.head_scatter_size,
             self.max_num_tokens,
             is_lse_base_on_e,
         )
@@ -1426,6 +1449,7 @@ def get_direct_dcp_a2a_workspace(
     head_dim: int,
     dtype: torch.dtype,
     num_ubatches: int,
+    head_scatter_size: int | None = None,
 ) -> DirectDCPA2AWorkspace | None:
     if not direct_cp_enabled(
         group, dtype, envs.VLLM_USE_DIRECT_DCP_A2A, _A2A_SUPPORTED_DTYPES
@@ -1439,6 +1463,7 @@ def get_direct_dcp_a2a_workspace(
         head_dim,
         dtype,
         num_ubatches,
+        head_scatter_size=head_scatter_size,
     )
 
 
@@ -1758,6 +1783,7 @@ class MLADCPManager:
         parallel_config = vllm_config.parallel_config
         self.group = get_dcp_group()
         self.use_a2a = parallel_config.dcp_comm_backend == "a2a"
+        self.use_pcp = use_pcp
         self.pcp_group: GroupCoordinator | None = get_pcp_group() if use_pcp else None
         self.a2a_scatter_group: GroupCoordinator | None = None
         self.a2a_scatter_size = 1
@@ -1862,7 +1888,7 @@ class MLADCPManager:
         use_pcp: bool,
     ) -> DCPCombine:
         direct_workspace = None
-        if self.use_a2a and not use_pcp:
+        if self.use_a2a:
             direct_workspace = get_direct_dcp_a2a_workspace(
                 self.group,
                 self.device,
@@ -1871,6 +1897,9 @@ class MLADCPManager:
                 head_dim,
                 dtype,
                 self.num_ubatches,
+                head_scatter_size=(
+                    self.a2a_scatter_size if use_pcp else self.group.world_size
+                ),
             )
         self.direct_a2a = direct_workspace
         if direct_workspace is not None:
@@ -1919,9 +1948,6 @@ class MLADCPManager:
         seq_lens: torch.Tensor | None = None,
         query_start_loc: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        # Forced MQA path pass all batch tokens (including prefill) into combine,
-        # which may exceed the direct symmetric-memory workspace. Fall back to
-        # the nccl a2a combine for those cases.
         if partial_output.shape[0] <= direct_workspace.max_num_tokens:
             return direct_workspace.lse_reduce(
                 partial_output,
@@ -1929,6 +1955,17 @@ class MLADCPManager:
                 is_lse_base_on_e,
                 seq_lens,
                 query_start_loc,
+            )
+        if self.use_pcp:
+            assert self.pcp_group is not None
+            return dcp_pcp_a2a_lse_reduce(
+                partial_output,
+                partial_lse,
+                scatter_group=self.a2a_scatter_group,
+                reduce_group=self.pcp_group,
+                is_lse_base_on_e=is_lse_base_on_e,
+                seq_lens=seq_lens,
+                query_start_loc=query_start_loc,
             )
         return dcp_a2a_lse_reduce(
             partial_output,

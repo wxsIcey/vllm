@@ -484,12 +484,18 @@ steps:
   - vllm/v1/worker/gpu_worker.py
   - tests/distributed/test_mnnvl_alltoall.py
   - tests/distributed/test_eplb_execute.py
+  - tests/distributed/test_dcp_direct_a2a_lse_reduce.py
+  - vllm/v1/attention/ops/dcp.py
+  - vllm/v1/attention/ops/dcp_direct_a2a_cutedsl.py
+  - vllm/models/deepseek_v32/attention.py
+  - csrc/attention/dcp_utils/dcp_direct_a2a_lse_reduce.cu
 
   commands:
   # https://github.com/NVIDIA/nccl/issues/1838
   - export NCCL_CUMEM_HOST_ENABLE=0
   # test with torchrun tp=2 and dp=4 with ep
   - torchrun --nproc-per-node=8 examples/features/torchrun/torchrun_dp_example_offline.py --tp-size=2 --pp-size=1 --dp-size=4 --enable-ep
+  - pytest -v -s tests/distributed/test_dcp_direct_a2a_lse_reduce.py -k direct_pcp_dcp_a2a_matches_reference
   # The L4 EPLB Execution job has no NVLink, so it skips symm_mem.
   - pytest -v -s tests/distributed/test_eplb_execute.py -k symm_mem
   mirror:
@@ -670,6 +676,8 @@ steps:
   commands:
     - pytest -v -s tests/distributed/test_context_parallel.py
     - pytest -v -s tests/distributed/test_dcp_direct_a2a_lse_reduce.py -k direct_a2a_matches_reference
+    - pytest -v -s tests/distributed/test_dcp_direct_a2a_lse_reduce.py -k mla_dcp_manager_selects_direct_pcp_combine_and_packed_fallback
+    - pytest -v -s tests/distributed/test_dcp_direct_a2a_lse_reduce.py -k direct_pcp_dcp_a2a_matches_reference
     - pytest -v -s tests/v1/attention/test_shardq.py
     - pytest -v -s tests/distributed/test_dcp_a2a.py -k v_up_proj
     - pytest -v -s tests/v1/distributed/test_dbo.py
@@ -872,6 +880,8 @@ steps:
   - vllm/v1/core/kv_cache_utils.py
   - vllm/v1/kv_cache_interface.py
   - vllm/model_executor/models/
+  - vllm/model_executor/layers/attention/mla_attention.py
+  - vllm/v1/attention/ops/dcp.py
   - vllm/v1/worker/gpu/
   - vllm/v1/worker/gpu_worker.py
   - tests/distributed/
@@ -880,6 +890,7 @@ steps:
   - tests/benchmarks/test_forward_cli.py
   commands:
   - pytest -v -s tests/distributed/test_pp_cudagraph.py
+  - pytest -v -s tests/distributed/test_dcp_a2a.py -k pcp_dcp_packed_a2a
   - pytest -v -s tests/distributed/test_pipeline_parallel.py
   - pytest -v -s tests/v1/distributed/test_pp_dp_v2.py
   - pytest -v -s tests/benchmarks/test_forward_cli.py::test_bench_forward_pipeline
