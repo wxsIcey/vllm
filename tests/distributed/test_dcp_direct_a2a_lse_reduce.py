@@ -345,13 +345,7 @@ def test_mla_dcp_manager_selects_direct_backends(monkeypatch):
 
     group = MagicMock(world_size=2)
     monkeypatch.setattr(dcp_manager, "get_dcp_group", lambda: group)
-    direct_a2a = MagicMock(
-        max_num_tokens=16,
-        heads_per_rank=2,
-        head_scatter_size=2,
-        head_dim=4,
-        dtype=torch.bfloat16,
-    )
+    direct_a2a = MagicMock(max_num_tokens=16, cutedsl_counters=None)
     direct_query = MagicMock(max_num_tokens=16)
     direct_kv = MagicMock()
     monkeypatch.setattr(
@@ -416,14 +410,7 @@ def test_mla_dcp_manager_selects_direct_pcp_combine_and_packed_fallback(monkeypa
     monkeypatch.setattr(dcp_manager, "get_dcp_group", lambda: group)
     monkeypatch.setattr(dcp_manager, "get_pcp_group", lambda: pcp_group)
     monkeypatch.setattr(dcp_manager, "get_tp_group", lambda: tp_group)
-    direct = MagicMock(
-        max_num_tokens=4,
-        heads_per_rank=2,
-        head_scatter_size=2,
-        head_dim=4,
-        dtype=torch.bfloat16,
-        cutedsl_counters=None,
-    )
+    direct = MagicMock(max_num_tokens=4, cutedsl_counters=None)
     get_workspace = MagicMock(return_value=direct)
     monkeypatch.setattr(dcp_manager, "get_direct_dcp_a2a_workspace", get_workspace)
     packed_combine = MagicMock(return_value=torch.empty(1))

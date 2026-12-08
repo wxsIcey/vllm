@@ -37,7 +37,6 @@ from vllm.v1.attention.ops.cp_common import (
     DirectCPWorkspace,
     direct_cp_enabled,
     direct_cp_multicast_enabled,
-    symm_mem_available,
 )
 from vllm.v1.worker.ubatching import dbo_current_ubatch_id
 
@@ -1410,14 +1409,6 @@ class DirectDCPA2AWorkspace(DirectCPWorkspace):
     ) -> torch.Tensor:
         ubatch = dbo_current_ubatch_id()
         num_tokens = partial_output.shape[0]
-        if (
-            partial_output.stride(2) != 1
-            or partial_output.stride(1) != self.head_dim
-            or partial_output.stride(0) < partial_output.shape[1] * self.head_dim
-            or partial_output.stride(0) % 8
-            or partial_output.storage_offset() % 8
-        ):
-            partial_output = partial_output.clone(memory_format=torch.contiguous_format)
         output = partial_output.new_empty(
             (num_tokens, self.heads_per_rank, self.head_dim)
         )
@@ -1464,19 +1455,9 @@ def get_direct_dcp_a2a_workspace(
     num_ubatches: int,
     head_scatter_size: int | None = None,
 ) -> DirectDCPA2AWorkspace | None:
-    if head_scatter_size is None:
-        head_scatter_size = group.world_size
-    if head_dim % 8 or not 1 <= head_scatter_size <= group.world_size:
-        return None
-    if group.world_size % head_scatter_size:
-        return None
     if not direct_cp_enabled(
         group, dtype, envs.VLLM_USE_DIRECT_DCP_A2A, _A2A_SUPPORTED_DTYPES
     ):
-        return None
-    if dtype not in _A2A_SUPPORTED_DTYPES:
-        raise ValueError(f"Direct DCP A2A does not support {dtype}")
-    if not symm_mem_available or not current_platform.is_cuda():
         return None
     return DirectDCPA2AWorkspace(
         group.device_group,
@@ -1486,7 +1467,7 @@ def get_direct_dcp_a2a_workspace(
         head_dim,
         dtype,
         num_ubatches,
-        head_scatter_size,
+        head_scatter_size=head_scatter_size,
     )
 
 
@@ -1971,23 +1952,7 @@ class MLADCPManager:
         seq_lens: torch.Tensor | None = None,
         query_start_loc: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        expected_heads = (
-            direct_workspace.heads_per_rank * direct_workspace.head_scatter_size
-        )
-        lse_dtype_supported = partial_lse.dtype in (
-            torch.float32,
-            torch.float16,
-            torch.bfloat16,
-        )
-        if (
-            partial_output.ndim == 3
-            and partial_output.shape[0] <= direct_workspace.max_num_tokens
-            and partial_output.shape[1:] == (expected_heads, direct_workspace.head_dim)
-            and partial_output.dtype == direct_workspace.dtype
-            and partial_output.shape[0] > 0
-            and partial_lse.shape == partial_output.shape[:2]
-            and lse_dtype_supported
-        ):
+        if partial_output.shape[0] <= direct_workspace.max_num_tokens:
             return direct_workspace.lse_reduce(
                 partial_output,
                 partial_lse,
