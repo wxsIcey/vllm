@@ -8,6 +8,7 @@
 #include <torch/csrc/stable/library.h>
 #include <torch/headeronly/core/ScalarType.h>
 
+#include <cstdint>
 #include <cstdio>
 #include <optional>
 #include <type_traits>
@@ -66,9 +67,10 @@ __global__ void dispatch_output_lse_kernel(
     const int32_t* seq_lens, const int32_t* query_start_loc,
     const int64_t* peer_output_ptrs, const int64_t* peer_lse_ptrs,
     const int64_t* epoch_ptr, int64_t world_size, int64_t rank,
-    int64_t num_tokens, int64_t max_num_tokens, int64_t num_seqs,
-    int64_t heads_per_rank, int64_t head_dim, int64_t output_token_stride,
-    int64_t lse_token_stride, int64_t lse_head_stride) {
+    int64_t head_scatter_size, int64_t num_tokens, int64_t max_num_tokens,
+    int64_t num_seqs, int64_t heads_per_rank, int64_t head_dim,
+    int64_t output_token_stride, int64_t lse_token_stride,
+    int64_t lse_head_stride) {
   int64_t item = static_cast<int64_t>(blockIdx.x);
   int64_t destination_rank = item / num_tokens;
   int64_t token_idx = item - destination_rank * num_tokens;
@@ -88,7 +90,10 @@ __global__ void dispatch_output_lse_kernel(
   int64_t destination_item =
       ((parity * world_size + rank) * max_num_tokens + token_idx) *
       heads_per_rank;
-  int64_t source_head = destination_rank * heads_per_rank;
+  // DCP group members are ordered with TP rank varying fastest. Full
+  // PCP×TP DCP groups therefore repeat each head shard across PCP ranks.
+  int64_t destination_head_shard = destination_rank % head_scatter_size;
+  int64_t source_head = destination_head_shard * heads_per_rank;
 
   if (!empty_kv) {
     uint4* peer_output =
@@ -225,7 +230,7 @@ void direct_dcp_a2a_lse_reduce(
     torch::stable::Tensor& received_output, torch::stable::Tensor& received_lse,
     torch::stable::Tensor& received_signal, torch::stable::Tensor& epoch,
     torch::stable::Tensor& combined_output, int64_t world_size, int64_t rank,
-    int64_t max_num_tokens, bool is_lse_base_on_e) {
+    int64_t head_scatter_size, int64_t max_num_tokens, bool is_lse_base_on_e) {
   STD_TORCH_CHECK(partial_output.is_cuda() && partial_lse.is_cuda(),
                   "partial output and LSE must be CUDA tensors");
   auto output_dtype = partial_output.scalar_type();
@@ -241,6 +246,9 @@ void direct_dcp_a2a_lse_reduce(
                   "expected output [T,H,D] and LSE [T,H]");
   STD_TORCH_CHECK(world_size > 1, "world_size must be greater than 1");
   STD_TORCH_CHECK(rank >= 0 && rank < world_size, "invalid rank");
+  STD_TORCH_CHECK(head_scatter_size > 0 && head_scatter_size <= world_size &&
+                      world_size % head_scatter_size == 0,
+                  "head scatter size must divide world_size");
 
   int64_t num_tokens = partial_output.size(0);
   int64_t total_heads = partial_output.size(1);
@@ -251,19 +259,22 @@ void direct_dcp_a2a_lse_reduce(
   STD_TORCH_CHECK(
       partial_output.stride(2) == 1 && partial_output.stride(1) == head_dim &&
           output_token_stride >= total_heads * head_dim &&
-          output_token_stride % 8 == 0,
-      "partial output must have packed heads and an aligned token stride");
-  STD_TORCH_CHECK(num_tokens > 0 && num_tokens <= max_num_tokens,
-                  "token count exceeds symmetric buffer capacity");
-  STD_TORCH_CHECK(total_heads % world_size == 0,
-                  "attention heads must divide evenly across DCP ranks");
+          output_token_stride % 8 == 0 &&
+          reinterpret_cast<std::uintptr_t>(partial_output.data_ptr()) % 16 == 0,
+      "partial output must have packed heads and 16-byte aligned rows");
+  STD_TORCH_CHECK(
+      max_num_tokens > 0 && num_tokens > 0 && num_tokens <= max_num_tokens,
+      "token count exceeds symmetric buffer capacity");
+  STD_TORCH_CHECK(total_heads > 0 && total_heads % head_scatter_size == 0,
+                  "attention heads must divide evenly across head shards");
   STD_TORCH_CHECK(
       partial_lse.size(0) == num_tokens && partial_lse.size(1) == total_heads,
       "LSE shape must match attention output");
-  STD_TORCH_CHECK(head_dim % 8 == 0,
+  STD_TORCH_CHECK(head_dim > 0 && head_dim % 8 == 0,
                   "head_dim must be divisible by 8 for 16-byte stores");
-  int64_t heads_per_rank = total_heads / world_size;
-  STD_TORCH_CHECK(combined_output.scalar_type() == output_dtype &&
+  int64_t heads_per_rank = total_heads / head_scatter_size;
+  STD_TORCH_CHECK(combined_output.dim() == 3 &&
+                      combined_output.scalar_type() == output_dtype &&
                       combined_output.is_contiguous() &&
                       combined_output.is_cuda(),
                   "combined output must match the contiguous CUDA input");
@@ -272,6 +283,18 @@ void direct_dcp_a2a_lse_reduce(
                       combined_output.size(2) == head_dim,
                   "combined output has the wrong shape");
   STD_TORCH_CHECK(
+      received_output.dim() == 5 && received_output.size(0) == 2 &&
+          received_output.size(1) == world_size &&
+          received_output.size(2) == max_num_tokens &&
+          received_output.size(3) == heads_per_rank &&
+          received_output.size(4) == head_dim && received_lse.dim() == 4 &&
+          received_lse.size(0) == 2 && received_lse.size(1) == world_size &&
+          received_lse.size(2) == max_num_tokens &&
+          received_lse.size(3) == heads_per_rank &&
+          received_signal.dim() == 2 && received_signal.size(0) == 2 &&
+          received_signal.size(1) == world_size && epoch.numel() == 1,
+      "symmetric staging buffers do not match the direct A2A layout");
+  STD_TORCH_CHECK(
       received_output.scalar_type() == output_dtype &&
           received_lse.scalar_type() == torch::headeronly::ScalarType::Float &&
           received_signal.scalar_type() == torch::headeronly::ScalarType::Int,
@@ -279,7 +302,11 @@ void direct_dcp_a2a_lse_reduce(
   STD_TORCH_CHECK(
       peer_output_ptrs.scalar_type() == torch::headeronly::ScalarType::Long &&
           peer_lse_ptrs.scalar_type() == torch::headeronly::ScalarType::Long &&
-          peer_signal_ptrs.scalar_type() == torch::headeronly::ScalarType::Long,
+          peer_signal_ptrs.scalar_type() ==
+              torch::headeronly::ScalarType::Long &&
+          peer_output_ptrs.numel() == world_size &&
+          peer_lse_ptrs.numel() == world_size &&
+          peer_signal_ptrs.numel() == world_size,
       "peer pointer tables must be int64");
   const int32_t* seq_lens_ptr = nullptr;
   const int32_t* query_start_loc_ptr = nullptr;
@@ -323,9 +350,10 @@ void direct_dcp_a2a_lse_reduce(
             seq_lens_ptr, query_start_loc_ptr,
             peer_output_ptrs.const_data_ptr<int64_t>(),
             peer_lse_ptrs.const_data_ptr<int64_t>(),
-            epoch.const_data_ptr<int64_t>(), world_size, rank, num_tokens,
-            max_num_tokens, num_seqs, heads_per_rank, head_dim,
-            output_token_stride, lse_token_stride, lse_head_stride);
+            epoch.const_data_ptr<int64_t>(), world_size, rank,
+            head_scatter_size, num_tokens, max_num_tokens, num_seqs,
+            heads_per_rank, head_dim, output_token_stride, lse_token_stride,
+            lse_head_stride);
   };
   if (lse_dtype == torch::headeronly::ScalarType::Float) {
     launch_dispatch.operator()<float>();
@@ -373,7 +401,8 @@ STABLE_TORCH_LIBRARY_FRAGMENT(_C, direct_dcp_a2a_ops) {
       "Tensor? query_start_loc, Tensor peer_output_ptrs, "
       "Tensor peer_lse_ptrs, Tensor peer_signal_ptrs, Tensor! received_output, "
       "Tensor! received_lse, Tensor! received_signal, Tensor! epoch, "
-      "Tensor! combined_output, int world_size, int rank, "
+      "Tensor! combined_output, int world_size, int rank, int "
+      "head_scatter_size, "
       "int max_num_tokens, bool is_lse_base_on_e) -> ()");
 }
 

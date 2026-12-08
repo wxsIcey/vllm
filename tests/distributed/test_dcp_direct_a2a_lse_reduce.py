@@ -345,7 +345,13 @@ def test_mla_dcp_manager_selects_direct_backends(monkeypatch):
 
     group = MagicMock(world_size=2)
     monkeypatch.setattr(dcp_manager, "get_dcp_group", lambda: group)
-    direct_a2a = MagicMock(max_num_tokens=16)
+    direct_a2a = MagicMock(
+        max_num_tokens=16,
+        heads_per_rank=2,
+        head_scatter_size=2,
+        head_dim=4,
+        dtype=torch.bfloat16,
+    )
     direct_query = MagicMock(max_num_tokens=16)
     direct_kv = MagicMock()
     monkeypatch.setattr(
@@ -386,7 +392,8 @@ def test_mla_dcp_manager_selects_direct_backends(monkeypatch):
     gathered_kv, local_kv = torch.empty(4, 8), torch.empty(2, 8)
     manager.kv_gather(gathered_kv, local_kv)
     direct_kv.gather.assert_called_once_with(gathered_kv, local_kv)
-    output, lse = torch.empty(1), torch.empty(1)
+    output = torch.empty(1, 4, 4, dtype=torch.bfloat16)
+    lse = torch.empty(1, 4)
     seq_lens = torch.ones(1, dtype=torch.int32)
     query_start_loc = torch.tensor([0, 1], dtype=torch.int32)
     manager.combine(
@@ -397,6 +404,63 @@ def test_mla_dcp_manager_selects_direct_backends(monkeypatch):
     )
     direct_a2a.lse_reduce.assert_called_once_with(
         output, lse, False, seq_lens, query_start_loc
+    )
+
+
+def test_mla_dcp_manager_selects_direct_pcp_combine_and_packed_fallback(monkeypatch):
+    import vllm.v1.attention.ops.dcp as dcp_manager
+
+    group = MagicMock(world_size=4)
+    pcp_group = MagicMock(world_size=2)
+    tp_group = MagicMock(world_size=2)
+    monkeypatch.setattr(dcp_manager, "get_dcp_group", lambda: group)
+    monkeypatch.setattr(dcp_manager, "get_pcp_group", lambda: pcp_group)
+    monkeypatch.setattr(dcp_manager, "get_tp_group", lambda: tp_group)
+    direct = MagicMock(
+        max_num_tokens=4,
+        heads_per_rank=2,
+        head_scatter_size=2,
+        head_dim=4,
+        dtype=torch.bfloat16,
+        cutedsl_counters=None,
+    )
+    get_workspace = MagicMock(return_value=direct)
+    monkeypatch.setattr(dcp_manager, "get_direct_dcp_a2a_workspace", get_workspace)
+    packed_combine = MagicMock(return_value=torch.empty(1))
+    monkeypatch.setattr(dcp_manager, "dcp_pcp_a2a_lse_reduce", packed_combine)
+
+    manager = dcp_manager.MLADCPManager(
+        vllm_config=_manager_config(),
+        device=torch.device("cpu"),
+        num_heads=2,
+        query_head_dim=8,
+        output_head_dim=4,
+        query_dtype=torch.bfloat16,
+        output_dtype=torch.bfloat16,
+        padded_num_heads=None,
+        is_lse_base_on_e=True,
+        use_pcp=True,
+    )
+
+    assert get_workspace.call_args.kwargs["head_scatter_size"] == 2
+    direct_output = torch.empty(3, 4, 4, dtype=torch.bfloat16)
+    direct_lse = torch.empty(3, 4)
+    manager.combine(direct_output, direct_lse, seq_lens=None, query_start_loc=None)
+    direct.lse_reduce.assert_called_once_with(
+        direct_output, direct_lse, True, None, None
+    )
+
+    large_output = torch.empty(5, 4, 4, dtype=torch.bfloat16)
+    large_lse = torch.empty(5, 4)
+    manager.combine(large_output, large_lse, seq_lens=None, query_start_loc=None)
+    packed_combine.assert_called_once_with(
+        large_output,
+        large_lse,
+        scatter_group=tp_group,
+        reduce_group=pcp_group,
+        is_lse_base_on_e=True,
+        seq_lens=None,
+        query_start_loc=None,
     )
 
 
@@ -956,6 +1020,7 @@ class _SimulatedA2ARanks:
                     outputs[rank],
                     self.world_size,
                     rank,
+                    self.world_size,
                     _A2A_MAX_NUM_TOKENS,
                     base_e,
                 )
@@ -1409,6 +1474,154 @@ def test_distributed_direct_a2a_matches_reference(
             "TEST_LSE_LAYOUT": lse_layout,
             "LSE_BASE_E": lse_base_e,
             "TEST_IMPL": impl,
+        },
+    )
+
+
+def _distributed_direct_pcp_dcp_a2a_worker(env: dict[str, str]) -> None:
+    update_environment_variables(env)
+    local_rank = int(env["LOCAL_RANK"])
+    device = torch.device(f"cuda:{local_rank}")
+    torch.accelerator.set_device_index(local_rank)
+    dist.init_process_group(backend="nccl")
+    try:
+        from vllm.v1.attention.ops.dcp import _lse_weighted_combine
+
+        global_rank = dist.get_rank()
+        if env["TEST_TOPOLOGY"] == "pcp_group":
+            groups = [dist.new_group([0, 2]), dist.new_group([1, 3])]
+            group = groups[global_rank % 2]
+        else:
+            group = dist.group.WORLD
+        rank = dist.get_rank(group)
+        world_size = dist.get_world_size(group)
+        head_scatter_size = int(env["TEST_HEAD_SCATTER_SIZE"])
+        heads_per_rank, head_dim, max_num_tokens = 6, 512, 32
+        total_heads = heads_per_rank * head_scatter_size
+        workspace = dcp.DirectDCPA2AWorkspace(
+            group,
+            device,
+            max_num_tokens,
+            heads_per_rank,
+            head_dim,
+            torch.bfloat16,
+            head_scatter_size=head_scatter_size,
+        )
+
+        def make_inputs(seed: int) -> tuple[torch.Tensor, torch.Tensor]:
+            generator = torch.Generator(device=device).manual_seed(
+                seed * world_size + rank
+            )
+            output = torch.randn(
+                7,
+                total_heads,
+                head_dim,
+                device=device,
+                dtype=torch.bfloat16,
+                generator=generator,
+            )
+            lse = torch.randn(
+                7, total_heads, device=device, dtype=torch.float32, generator=generator
+            )
+            return output, lse
+
+        def check(
+            output: torch.Tensor,
+            lse: torch.Tensor,
+            actual: torch.Tensor | None = None,
+        ) -> torch.Tensor:
+            if actual is None:
+                actual = workspace.lse_reduce(output, lse, is_lse_base_on_e=True)
+            gathered_output = [torch.empty_like(output) for _ in range(world_size)]
+            gathered_lse = [torch.empty_like(lse) for _ in range(world_size)]
+            dist.all_gather(gathered_output, output, group=group)
+            dist.all_gather(gathered_lse, lse, group=group)
+            start = (rank % head_scatter_size) * heads_per_rank
+            head_slice = slice(start, start + heads_per_rank)
+            expected = _lse_weighted_combine(
+                torch.stack(
+                    [value[:, head_slice] for value in gathered_output]
+                ).float(),
+                torch.stack([value[:, head_slice] for value in gathered_lse]),
+                is_lse_base_on_e=True,
+            )
+            _assert_close(actual, expected, torch.bfloat16)
+            return actual
+
+        output, lse = make_inputs(0)
+        actual = check(output, lse)
+        if env["TEST_TOPOLOGY"] == "full":
+            outputs = [torch.empty_like(actual) for _ in range(world_size)]
+            dist.all_gather(outputs, actual, group=group)
+            for peer_rank in range(world_size):
+                if peer_rank % head_scatter_size == rank % head_scatter_size:
+                    assert torch.equal(outputs[rank], outputs[peer_rank])
+
+        static_output, static_lse = make_inputs(1)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            captured = workspace.lse_reduce(
+                static_output, static_lse, is_lse_base_on_e=True
+            )
+        for replay in range(3):
+            replay_output, replay_lse = make_inputs(replay + 2)
+            static_output.copy_(replay_output)
+            static_lse.copy_(replay_lse)
+            graph.replay()
+            torch.accelerator.synchronize()
+            check(static_output, static_lse, captured)
+    finally:
+        dist.destroy_process_group()
+
+
+@pytest.mark.parametrize(
+    "topology,world_size,head_scatter_size",
+    [
+        pytest.param(
+            "pcp",
+            2,
+            1,
+            marks=pytest.mark.skipif(
+                torch.accelerator.device_count() < 2
+                or not torch.cuda.is_available()
+                or torch.version.hip is not None,
+                reason="Need 2 GPUs.",
+            ),
+        ),
+        pytest.param(
+            "pcp_group",
+            4,
+            1,
+            marks=pytest.mark.skipif(
+                torch.accelerator.device_count() < 4
+                or not torch.cuda.is_available()
+                or torch.version.hip is not None,
+                reason="Need 4 GPUs.",
+            ),
+        ),
+        pytest.param(
+            "full",
+            4,
+            2,
+            marks=pytest.mark.skipif(
+                torch.accelerator.device_count() < 4
+                or not torch.cuda.is_available()
+                or torch.version.hip is not None,
+                reason="Need 4 GPUs.",
+            ),
+        ),
+    ],
+)
+def test_distributed_direct_pcp_dcp_a2a_matches_reference(
+    topology: str, world_size: int, head_scatter_size: int
+):
+    """Reduce PCP KV shards with either local or TP-scattered output heads."""
+    _distributed_run(
+        _distributed_direct_pcp_dcp_a2a_worker,
+        world_size=world_size,
+        extra_env={
+            "TEST_TOPOLOGY": topology,
+            "TEST_HEAD_SCATTER_SIZE": str(head_scatter_size),
         },
     )
 

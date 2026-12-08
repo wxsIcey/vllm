@@ -560,6 +560,7 @@ def direct_dcp_a2a_lse_reduce_cutedsl(
     combined_output: torch.Tensor,
     world_size: int,
     rank: int,
+    head_scatter_size: int,
     max_num_tokens: int,
     is_lse_base_on_e: bool,
     *,
@@ -573,6 +574,10 @@ def direct_dcp_a2a_lse_reduce_cutedsl(
     are checked (metadata only), as a bad shape would write into peer memory.
     """
     num_tokens, heads_per_rank, _ = combined_output.shape
+    _check(
+        head_scatter_size == world_size,
+        "head scatter size must equal world size",
+    )
     total_heads = world_size * heads_per_rank
     _check(
         0 < num_tokens <= max_num_tokens
