@@ -88,9 +88,11 @@ from .utils import (
     expand_strided_descs,
     gdn_spec,
     make_kv_cache_group,
+    mtp_gdn_spec,
     pair_groups,
     pair_locals,
     pair_remotes,
+    set_mtp_config,
 )
 
 
@@ -2698,7 +2700,9 @@ def _blocks_per_request(group):
     return 1 if issubclass(group.manager_cls, MambaManager) else 2
 
 
-def _real_model_worker(engine_id, vllm_config, kv_cache_config, caches):
+def _real_model_worker(
+    engine_id, vllm_config, kv_cache_config, caches, *, rank=0, tp=1
+):
     from vllm.config import set_current_vllm_config
     from vllm.distributed.kv_transfer.kv_connector.v1.nixl.worker import (
         NixlConnectorWorker,
@@ -2717,8 +2721,8 @@ def _real_model_worker(engine_id, vllm_config, kv_cache_config, caches):
     fake_platform.get_nixl_memory_type.return_value = "VRAM"
     with (
         patch.object(bw, "NixlWrapper", _RecordingNixl),
-        patch.object(bw, "get_tensor_model_parallel_rank", return_value=0),
-        patch.object(bw, "get_tensor_model_parallel_world_size", return_value=1),
+        patch.object(bw, "get_tensor_model_parallel_rank", return_value=rank),
+        patch.object(bw, "get_tensor_model_parallel_world_size", return_value=tp),
         patch.object(bw, "get_current_attn_backends", return_value=[fake_backend]),
         patch.object(bw, "select_common_block_size", lambda size, *_: size),
         patch.object(bw, "current_platform", fake_platform),
@@ -2861,6 +2865,219 @@ def test_real_model_layout_pull_copies_every_page(
     for t in storages.values():
         raw = torch.empty(0, dtype=torch.uint8).set_(t.untyped_storage())
         assert not raw.any(), "D bytes outside the request's pages changed"
+
+
+def _gdn_config(replay, prefix):
+    from vllm.config.mamba import MambaBackendEnum
+
+    config = create_vllm_config(
+        model="Qwen/Qwen3.5-0.8B",
+        block_size=64,
+        kv_role="kv_consumer" if replay else "kv_producer",
+        kv_connector_extra_config={"mamba_checkpoint_backoff": prefix},
+    )
+    config.scheduler_config.disable_hybrid_kv_cache_manager = False
+    config.kv_transfer_config.kv_buffer_device = "cuda"
+    config.cache_config.use_replayssm = replay
+    config.cache_config.enable_prefix_caching = prefix
+    config.cache_config.replayssm_buffer_len = 16
+    config.cache_config.mamba_ssm_cache_dtype = "float32"
+    config.mamba_config.backend = MambaBackendEnum.TRITON
+    set_mtp_config(config, 3)
+    return config
+
+
+def _gdn_worker(replay, prefix, rank=0, tp=1):
+    config = _gdn_config(replay, prefix)
+    config.parallel_config.tensor_parallel_size = tp
+    config.validate_mamba_cached_kernel()
+    gdn = mtp_gdn_spec(replay)
+    attn = AttentionSpec(
+        block_size=64, num_kv_heads=1, head_size=8, dtype=torch.bfloat16
+    )
+    groups = [
+        make_kv_cache_group(["attn"], attn),
+        make_kv_cache_group(
+            ["gdn"],
+            MambaManager.layer_config(
+                gdn,
+                enable_prefix_caching=prefix,
+                num_speculative_blocks=0 if replay else 3,
+            ),
+        ),
+    ]
+    n = 6 if replay else 8
+    kv = as_single_stage(
+        KVCacheConfig(num_blocks=n, kv_cache_groups=groups, kv_cache_tensors=[])
+    )
+    caches = {}
+    for name, spec in (("attn", attn), ("gdn", gdn)):
+        raw = torch.full(
+            (n * spec.page_size_bytes,), -1 if replay else 37, dtype=torch.int8
+        )
+        tensor = KVCacheTensor(
+            raw.numel(), [name], raw.numel(), spec.page_size_bytes, 0
+        )
+        (caches[name],) = create_kv_cache_views(
+            raw, spec, n, KVCacheLayout.LBNHC, tensor
+        )
+    return _real_model_worker(
+        "D" if replay else "P", config, kv, caches, rank=rank, tp=tp
+    )
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize(
+    "options",
+    [
+        {"kv_connector_extra_config": {"transfer_mode": "push"}},
+        {"kv_connector_extra_config": {"bidirectional_kv_xfer": True}},
+        {"kv_connector_extra_config": {"enforce_handshake_compat": False}},
+        {"kv_connector": "NixlPushConnector"},
+        {"kv_role": "kv_producer"},
+        {"kv_role": "kv_both"},
+        {"kv_buffer_device": "cpu"},
+        {"enable_kv_checksum": True},
+        {"enable_permute_local_kv": True},
+        {"kv_load_failure_policy": "recompute"},
+        {
+            "kv_connector": "MultiConnector",
+            "kv_connector_extra_config": {
+                "connectors": [
+                    {"kv_connector": "NixlPullConnector", "kv_role": "kv_consumer"}
+                ]
+            },
+        },
+    ],
+)
+def test_gdn_replayssm_rejects_unsupported_connector(options):
+    config = _gdn_config(True, True)
+    config.kv_transfer_config = replace(config.kv_transfer_config, **options)
+    with pytest.raises(ValueError, match="--use-replayssm with KV connectors"):
+        config.validate_mamba_cached_kernel()
+
+
+@pytest.mark.cpu_test
+def test_gdn_replayssm_requires_fixed_mtp():
+    config = _gdn_config(True, True)
+    config.kv_transfer_config.kv_connector = "NixlPullConnector"
+    config.validate_mamba_cached_kernel()
+    for method, depth in (("ngram", 3), ("mtp", 2)):
+        config.speculative_config.method = method
+        config.speculative_config.num_speculative_tokens = depth
+        with pytest.raises(ValueError, match="fixed MTP"):
+            config.validate_mamba_cached_kernel()
+
+
+@pytest.mark.cpu_test
+def test_gdn_replayssm_rejects_incompatible_producers():
+    p, d = _gdn_worker(False, True), _gdn_worker(True, True)
+    remote = msgspec.msgpack.decode(
+        p.xfer_handshake_metadata.agent_metadata_bytes, type=NixlAgentMetadata
+    )
+    contract = remote.gdn_producer
+    assert contract is not None
+    _, temporal = contract.states["gdn"]
+    wrong_dtype = {"gdn": (((16, 6), "torch.float16"), temporal)}
+    for invalid in (
+        None,
+        replace(contract, states=wrong_dtype),
+        replace(contract, prefix_caching=False),
+        replace(contract, checkpoint_backoff=False),
+        replace(contract, block_sizes=(64, 128)),
+    ):
+        with pytest.raises(ValueError, match="plain NIXL GDN producer"):
+            d.add_remote_agent(replace(remote, gdn_producer=invalid))
+    with pytest.raises(ValueError, match="parallelism"):
+        d.add_remote_agent(remote, remote_tp_size=2)
+    with pytest.raises(ValueError, match="physical pages"):
+        d.add_remote_agent(replace(remote, block_strides=[2048, 4096]))
+    views = remote.layer_meta_tensors["gdn"]
+    views["extra"] = views["temporal"]
+    with pytest.raises(ValueError, match="transfer views"):
+        d.add_remote_agent(remote)
+    del views["extra"], views["temporal"]
+    with pytest.raises(ValueError, match="transfer views"):
+        d.add_remote_agent(remote)
+    assert not d.nixl_wrapper.dlists
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize(
+    "prefix, local, status, rank, tp",
+    [
+        (False, [3, 4], "DONE", 0, 1),
+        (True, [], "DONE", 0, 1),
+        (True, None, "notify", 0, 1),
+        (True, [3], "expired", 0, 1),
+        (True, [3], "ERR", 0, 1),
+        *((True, [3], "DONE", rank, 4) for rank in range(4)),
+    ],
+)
+def test_gdn_replayssm_pull(prefix, local, status, rank, tp):
+    p = _gdn_worker(False, prefix, rank, tp)
+    d = _gdn_worker(True, prefix, rank, tp)
+    assert p.compat_hash == d.compat_hash
+    remote = msgspec.msgpack.decode(
+        p.xfer_handshake_metadata.agent_metadata_bytes, type=NixlAgentMetadata
+    )
+    d._remote_agents["P"] = {
+        (0, rank): d.add_remote_agent(remote, remote_tp_rank=rank, remote_tp_size=tp)
+    }
+    metadata = NixlConnectorMetadata()
+    metadata.add_new_req_to_recv(
+        request_id="req",
+        local_block_ids=([2], local) if local is not None else (),
+        awaiting_kvs=local is not None,
+        kv_transfer_params={
+            "remote_block_ids": [[1], [5]],
+            "remote_engine_id": "P",
+            "remote_request_id": "p-req",
+            "remote_host": "remote-host",
+            "remote_port": 1234,
+            "tp_size": tp,
+        },
+    )
+    source = p.device_kv_caches["gdn"][5]
+    source.copy_(_tag(source, "gdn", 5))
+    d.start_load_kv(metadata)
+    page = d.device_kv_caches["gdn"]
+    if status == "notify":
+        assert not d.nixl_wrapper.xfers
+        assert not d.get_transfer_results().finished_recving
+        assert (page == -1).all()
+        return
+    transferred = sum(
+        int(d.nixl_wrapper.dlists[handle][ids, 1].sum())
+        for _, handle, ids, _, _ in d.nixl_wrapper.xfers
+    )
+    state_bytes = p._layer_specs["gdn"].unpadded_page_size_bytes if local else 0
+    assert transferred == p._layer_specs["attn"].page_size_bytes + state_bytes
+    _run_recorded_copies(d.nixl_wrapper)
+    conv, state, *rings, trackers = d._layer_specs["gdn"].split_states(page)
+    with patch.object(d.nixl_wrapper, "check_xfer_state", return_value="PROC"):
+        assert not d.get_transfer_results().finished_recving
+    assert (trackers == -1).all()
+    if status == "expired":
+        d._engine_clock_offset["P"] = 0
+        metadata.reqs_to_recv["req"].remote.blocks_expiry_time = 0
+    completion = "ERR" if status == "ERR" else "DONE"
+    with patch.object(d.nixl_wrapper, "check_xfer_state", return_value=completion):
+        results = d.get_transfer_results()
+    if status != "DONE":
+        assert results.failed_recving == {"req"}
+        assert (trackers == -1).all()
+        return
+    assert results.finished_recving == {"req"}
+    if local:
+        expected = p._layer_specs["gdn"].split_states(p.device_kv_caches["gdn"])
+        assert torch.equal(conv[3], expected[0][5])
+        assert torch.equal(state[3], expected[1][5])
+        assert (trackers[3] == 0).all()
+        assert all(ring.isnan().all() for ring in rings)
+        assert (page[[0, 1, 2, 4, 5]] == -1).all()
+    else:
+        assert (page == -1).all()
 
 
 _PP_TARGET_LAYERS = [f"model.layers.{i}.self_attn.attn" for i in range(4)]

@@ -817,6 +817,33 @@ def test_read_blocks_for_req_expands_remote_ids(
     "local_block_ids,remote_block_ids,"
     "expected_local,expected_remote",
     [
+        pytest.param(
+            1,
+            1,
+            [[4], []],
+            [[14], [12]],
+            [[4], []],
+            [[14], []],
+            id="ssm_cached_locally",
+        ),
+        pytest.param(
+            1,
+            1,
+            [[4], [7, 9]],
+            [[14], [12]],
+            [[4], [7]],
+            [[14], [12]],
+            id="ssm_extra_decode_slot",
+        ),
+        pytest.param(
+            1,
+            1,
+            [[], [7]],
+            [[14], [12]],
+            [[], [7]],
+            [[], [12]],
+            id="fa_cached_locally",
+        ),
         # 10 kernel blocks of data, local has more logical blocks.
         # remote physical_per_logical=10 → 1 logical → 10 kernel blocks
         # local  physical_per_logical=6  → 2 logical → 12 kernel blocks
@@ -1647,6 +1674,12 @@ def test_exchange_clipped_blocks_ssm_single_state():
     )
     sched.blocks_per_sw = [2, 0]
     assert sched.get_exchange_clipped_blocks(([1, 2, 3], [7, 8, 9])) == ([2, 3], [7])
+
+    # MTP3 reserves three scratch slots on P and none on ReplaySSM D.
+    sched._ssm_spec_blocks = [None, 3]
+    assert sched.get_exchange_clipped_blocks(([1], [0, 7, 8, 9, 10]))[1] == [7]
+    sched._ssm_spec_blocks = [None, 0]
+    assert sched.get_exchange_clipped_blocks(([1], [0, 6, 7]))[1] == [7]
 
     # Non-mamba models pass through unchanged.
     fa_sched = make_nixl_scheduler(has_mamba=False)

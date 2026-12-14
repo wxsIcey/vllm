@@ -344,6 +344,10 @@ class MultiComponentSpec(KVCacheSpec):
     def components(self) -> dict[str, KVCacheSpec]:
         return dict(self.component_specs)
 
+    def transfers_component(self, name: str) -> bool:
+        """Whether workers exchange this component of the allocated page."""
+        return True
+
     @property
     def component_alignment(self) -> int:
         """Byte alignment of each component within the page."""
@@ -395,12 +399,13 @@ class MultiComponentSpec(KVCacheSpec):
         return views
 
     def slice_for_tp_transfer(self, cache: torch.Tensor) -> dict[str, torch.Tensor]:
-        """Each component's views, sliced by its own spec."""
+        """Slice transferred components at their offsets in the full page."""
         return {
             f"{name}/{sub}".rstrip("/"): view
             for (name, spec), part in zip(
                 self.components.items(), self.split(cache).values(), strict=True
             )
+            if self.transfers_component(name)
             for sub, view in spec.slice_for_tp_transfer(part).items()
         }
 
@@ -685,6 +690,21 @@ class MambaSpec(MultiComponentSpec):
     # False: the state is sharded across TP ranks (e.g. GDN). True: every TP
     # rank holds the full state (e.g. the replicated PLE conv state).
     tp_replicated: bool = False
+    transfer_component_names: tuple[str, ...] = field(default=(), kw_only=True)
+    """Explicit transfer subset for pages with local state. Empty means all."""
+
+    def __post_init__(self):
+        super().__post_init__()
+        names = self.transfer_component_names
+        if names and (
+            self.tp_replicated
+            or tuple(k for k in self.components if k in names) != names
+        ):
+            raise ValueError(f"Invalid Mamba transfer components: {names}")
+
+    def transfers_component(self, name: str) -> bool:
+        names = self.transfer_component_names
+        return not names or name in names
 
     @property
     def components(self) -> dict[str, KVCacheSpec]:

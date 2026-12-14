@@ -76,8 +76,22 @@ KV_CHECKSUM_NOTIF_PREFIX = b"KV_CHECKSUM:"
 #      slice_for_tp_transfer views
 #  19: Require transfer_id in kv_transfer_params and PUSH_REG for push mode
 #  20: Push WRITE completion notifs can carry KV checksums
+#  21: Advertise the ordinary GDN state a ReplaySSM consumer can import
 #
-NIXL_CONNECTOR_VERSION: int = 20
+NIXL_CONNECTOR_VERSION: int = 21
+
+
+@dataclass(slots=True)
+class GdnTransferSpec:
+    """Only advertised by a plain GDN producer with compatible MTP settings."""
+
+    architecture: str
+    tp_size: int
+    prefix_caching: bool
+    checkpoint_backoff: bool
+    block_sizes: tuple[int, ...]
+    # Original shape and dtype of each state, before converting to byte views.
+    states: dict[str, tuple[tuple[tuple[int, ...], str], ...]]
 
 
 @dataclass(slots=True)
@@ -107,6 +121,7 @@ class NixlAgentMetadata:
     layer_meta_tensors: dict[str, SerializedLayerMetaTensors] = field(
         default_factory=dict
     )
+    gdn_producer: GdnTransferSpec | None = None
 
 
 @dataclass(slots=True)
@@ -304,6 +319,8 @@ class ReqMeta:
     # Worker-only, per-group range of the remote-sized sub-blocks of each local
     # group a pull covers. None derives it from the block counts.
     covered_sub_blocks: list[range] | None = None
+    # Worker-only physical slots actually read, keyed by transfer group.
+    imported_gdn_blocks: dict[int, set[int]] | None = None
 
 
 class NixlConnectorMetadata(KVConnectorMetadata):

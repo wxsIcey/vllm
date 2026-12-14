@@ -367,6 +367,35 @@ def test_mamba_page_covers_a_drafter_with_more_kv_per_token(draft_kv_heads):
     assert cache_config.mamba_page_size_padded == max(target_page, draft_page)
 
 
+@pytest.mark.parametrize("prefix", [False, True])
+def test_gdn_replayssm_and_plain_pages_align_to_the_same_physical_page(prefix):
+    from tests.v1.kv_connector.unit.utils import create_vllm_config, set_mtp_config
+    from vllm.model_executor.layers.mamba.abstract import (
+        get_mamba_num_speculative_blocks,
+    )
+
+    def align(replay, block_size=16):
+        config = create_vllm_config(
+            model="Qwen/Qwen3.5-0.8B", block_size=block_size, dtype="bfloat16"
+        )
+        set_mtp_config(config, 3)
+        cache = config.cache_config
+        cache.enable_prefix_caching = prefix
+        cache.mamba_ssm_cache_dtype = "float32"
+        cache.use_replayssm = replay
+        cache.replayssm_buffer_len = 16
+        Platform._align_hybrid_block_size(config, _mock_backend([MultipleOf(16)]))
+        assert get_mamba_num_speculative_blocks(config) == (0 if replay else 3)
+        return cache
+
+    d = align(True)
+    assert align(False).block_size < d.block_size
+    p = align(False, d.block_size)
+    assert p.block_size == d.block_size
+    assert p.mamba_page_size_padded == d.mamba_page_size_padded
+    assert p.mamba_page_size_padded is not None
+
+
 @pytest.mark.parametrize("enable_prefix_caching", [False, True])
 def test_packed_hybrid_block_size_hook_sets_the_block_size(
     monkeypatch, enable_prefix_caching

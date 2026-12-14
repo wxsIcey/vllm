@@ -8,6 +8,8 @@ have written itself, for prefill/decode engines with different TP sizes and
 layouts.
 """
 
+from dataclasses import replace
+
 import pytest
 import torch
 
@@ -16,6 +18,7 @@ from tests.v1.kv_connector.unit.utils import (
     gdn_spec,
     mamba2_spec,
     mamba_rank_pages,
+    mtp_gdn_spec,
     transfer_kv,
 )
 from vllm.distributed.kv_transfer.kv_connector.utils import pair_shards
@@ -248,6 +251,47 @@ def test_mamba_spec_without_tp_layout_transfers_only_whole_pages():
     assert [v.numel() // NUM_BLOCKS for v in views(8).values()] == [96, 128]
     with pytest.raises(NotImplementedError):
         pair_shards(views(8), 2, 0, views(16), 1, receiving=True)
+
+
+def test_gdn_replayssm_keeps_full_allocation_and_transfers_canonical_states():
+    """ReplaySSM allocation keeps all six states while exposing only conv/SSM."""
+    p, d = mtp_gdn_spec(False), mtp_gdn_spec(True)
+    assert list(d.components) == [
+        "conv",
+        "temporal",
+        "d_ring",
+        "k_ring",
+        "g_ring",
+        "ring_trackers",
+    ]
+    assert p.shapes == d.shapes[:2] == ((16, 6), (2, 4, 4))
+    assert d.shapes[2:] == ((2, 20, 4), (1, 20, 4), (2, 20), (2,))
+    assert p.unpadded_page_size_bytes < d.unpadded_page_size_bytes
+    assert p.page_size_bytes == d.page_size_bytes
+
+    raw = torch.arange(NUM_BLOCKS * d.page_size_bytes, dtype=torch.int8)
+    pages = raw.view(NUM_BLOCKS, 1, 1, -1)
+    offset = 0
+    for state, shape, dtype in zip(
+        d.split_states(pages), d.shapes, d.dtypes, strict=True
+    ):
+        assert state.shape == (NUM_BLOCKS, *shape)
+        assert state.dtype == dtype
+        assert state.data_ptr() == raw.data_ptr() + offset
+        assert state.stride(0) * dtype.itemsize == d.page_size_bytes
+        offset += state[0].numel() * dtype.itemsize
+    assert offset == d.unpadded_page_size_bytes
+
+    p_views, d_views = (spec.slice_for_tp_transfer(pages) for spec in (p, d))
+    assert list(p_views) == list(d_views) == ["conv/q", "conv/k", "conv/v", "temporal"]
+    pairs = pair_shards(d_views, 1, 0, p_views, 1, receiving=True)[0]
+    assert all(torch.equal(src, dst) for src, dst in pairs)
+    assert (
+        sum(src.numel() for src, _ in pairs) == NUM_BLOCKS * p.unpadded_page_size_bytes
+    )
+    for names in (("conv", "missing"), ("conv", "conv")):
+        with pytest.raises(ValueError, match="Invalid Mamba transfer components"):
+            replace(d, transfer_component_names=names)
 
 
 def test_mamba2_replicated_groups_pair_whole_components():

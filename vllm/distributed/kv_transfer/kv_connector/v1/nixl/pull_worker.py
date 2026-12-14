@@ -408,6 +408,14 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
                     stage=stage,
                 ):
                     return
+                if self._gdn_trackers is not None and len(local_block_descs_ids):
+                    for group in self._gdn_trackers.by_group:
+                        if group in stage.desc_starts[rank] and local_ids[group]:
+                            if meta.imported_gdn_blocks is None:
+                                meta.imported_gdn_blocks = {}
+                            meta.imported_gdn_blocks.setdefault(group, set()).update(
+                                local_ids[group]
+                            )
 
         # Remote ranks we handshook with but read nothing from (e.g. replicas of
         # replicated KV) still need to hear that we have the blocks we need, so

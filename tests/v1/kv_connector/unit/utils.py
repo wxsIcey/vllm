@@ -1082,9 +1082,10 @@ def rank_kv_heads(tp_rank: int, tp_size: int, total_num_kv_heads: int) -> range:
 
 
 def _mamba_layer_spec(layer_cls: Any):
-    def build(*, conv_dim: int = 0, **kwargs) -> MambaSpec:
+    def build(*, conv_dim: int = 0, use_replayssm: bool = False, **kwargs) -> MambaSpec:
         spec, layout = MambaSpec(**kwargs), "SD" if conv_dim else "DS"
         layer = MagicMock(spec=layer_cls, model_n_groups=1)
+        layer.cache_config = CacheConfig(use_replayssm=use_replayssm)
         with (
             patch.object(MambaBase, "get_kv_cache_spec", return_value=spec),
             patch.object(mamba_utils, "get_conv_state_layout", return_value=layout),
@@ -1099,6 +1100,28 @@ def _mamba_layer_spec(layer_cls: Any):
 # (dim, state_len), 1 for (state_len, dim).
 mamba2_spec = _mamba_layer_spec(MambaMixer2)
 gdn_spec = _mamba_layer_spec(GatedDeltaNetAttention)
+
+
+def mtp_gdn_spec(
+    replay: bool, block_size: int = 64, page_size: int = 2048
+) -> MambaSpec:
+    """Small DS-layout GDN page with three draft tokens."""
+    from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
+
+    with patch.object(mamba_utils, "get_conv_state_layout", return_value="DS"):
+        shapes = mamba_utils.MambaStateShapeCalculator.gated_delta_net_state_shape(
+            1, 1, 2, 4, 4, 4, num_spec=3, replayssm_buffer_len=16 if replay else None
+        )
+    return gdn_spec(
+        block_size=block_size,
+        page_size_padded=page_size,
+        mamba_type=MambaAttentionBackendEnum.GDN_ATTN,
+        use_replayssm=replay,
+        shapes=shapes,
+        dtypes=mamba_utils.MambaStateDtypeCalculator.gated_delta_net_state_dtype(
+            torch.bfloat16, "auto", "float32", use_replayssm=replay
+        ),
+    )
 
 
 # Small Mamba layers by name: their conv state's `(global channels, replicated

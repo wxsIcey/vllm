@@ -32,6 +32,7 @@ from vllm.distributed.kv_transfer.kv_checksum.worker import (
     KVChecksumWorker,
     PendingKVChecksums,
     _group_fingerprint,
+    _mamba_caches,
     _mamba_components,
     _UnsupportedGroupError,
 )
@@ -61,7 +62,7 @@ from vllm.v1.kv_cache_interface import (
 )
 from vllm.v1.outputs import KVConnectorOutput, ModelRunnerOutput
 
-from .utils import MAMBA_LAYERS, mamba_rank_pages
+from .utils import MAMBA_LAYERS, mamba_rank_pages, mtp_gdn_spec
 
 # KV checksums are computed by a Triton kernel, on CUDA, ROCm or XPU.
 _NEEDS_TRITON = pytest.mark.skipif(
@@ -975,6 +976,29 @@ def test_mamba_fingerprint_identifies_the_global_states():
     assert fingerprint(shapes=((4, 8), (2, 8), (6,))) != fingerprint()
     assert fingerprint(tp_size=2) != fingerprint()
     assert fingerprint(2, tp_replicated=True) == fingerprint(tp_replicated=True)
+
+
+@pytest.mark.cpu_test
+def test_replayssm_checksum_uses_canonical_transfer_components():
+    """Checksum views match the canonical GDN transfer view, excluding rings."""
+    prefill_spec, spec = mtp_gdn_spec(False), mtp_gdn_spec(True)
+    cache = torch.empty(NUM_BLOCKS, 1, 1, spec.page_size_bytes, dtype=torch.int8)
+
+    assert _group_fingerprint(_group(spec, _mamba_name(2)), 1) == _group_fingerprint(
+        _group(prefill_spec, _mamba_name(2)), 1
+    )
+    components = _mamba_components(spec, tp_size=1)
+    assert [name for name, *_ in components] == [
+        "conv/q",
+        "conv/k",
+        "conv/v",
+        "temporal/",
+    ]
+    views = _mamba_caches(spec, cache, NUM_BLOCKS, number=0, tp_size=1)
+    assert len(views) == len(components)
+    assert sum(view.pieces.numel() * view.pieces.element_size() for view in views) == (
+        NUM_BLOCKS * prefill_spec.unpadded_page_size_bytes
+    )
 
 
 @_NEEDS_TRITON

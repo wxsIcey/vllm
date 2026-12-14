@@ -52,6 +52,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.metrics import KVConnectorStat
 from vllm.distributed.kv_transfer.kv_connector.v1.nixl.metadata import (
     GET_META_MSG,
     HB_NOTIF_PREFIX,
+    GdnTransferSpec,
     NixlAgentMetadata,
     NixlConnectorMetadata,
     NixlHandshakePayload,
@@ -59,6 +60,11 @@ from vllm.distributed.kv_transfer.kv_connector.v1.nixl.metadata import (
     ReqMeta,
     TransferHandle,
     compute_nixl_compatibility_hash,
+)
+from vllm.distributed.kv_transfer.kv_connector.v1.nixl.replayssm import (
+    ImportedGdnTrackers,
+    gdn_transfer_spec,
+    validate_gdn_producer,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.nixl.stats import (
     NixlKVConnectorStats,
@@ -224,6 +230,8 @@ class NixlBaseConnectorWorker:
     num_blocks: int
     pp_size: int
     _has_mamba: bool
+    _gdn_spec: GdnTransferSpec | None = None
+    _gdn_trackers: ImportedGdnTrackers | None = None
     vllm_config: "VllmConfig"
     kv_cache_config: "KVCacheConfig"
     region_members: list[list[str]]
@@ -1688,6 +1696,9 @@ class NixlBaseConnectorWorker:
 
         self.device_kv_caches = kv_caches
         self.dst_num_blocks[self.engine_id] = self.num_blocks
+        self._gdn_spec = gdn_transfer_spec(self)
+        if self._gdn_spec and self.vllm_config.cache_config.use_replayssm:
+            self._gdn_trackers = ImportedGdnTrackers(self, self._gdn_spec)
 
         if self._has_mamba:
             logger.info(
@@ -1730,6 +1741,7 @@ class NixlBaseConnectorWorker:
             dcp_size=self.dcp_size,
             pcp_size=self.pcp_size,
             region_members=self.region_members,
+            gdn_producer=self._gdn_spec if self._gdn_trackers is None else None,
             layer_group_ids={
                 name: self.kv_cache_config.transfer_group_index_by_layer[name]
                 for names in self.region_members
@@ -2110,6 +2122,10 @@ class NixlBaseConnectorWorker:
         pairs, remote_groups = self._pair_regions(
             nixl_agent_meta, remote_pp_stage=remote_pp_size > 1
         )
+        if self._gdn_trackers is not None:
+            validate_gdn_producer(
+                self, nixl_agent_meta, pairs, remote_tp_size, remote_pp_size
+            )
         # Every stage adds the remote cache group its groups pair with.
         remote_group_ids = self.remote_group_ids.setdefault(
             engine_id, list(range(len(self._group_spec_types)))
@@ -2513,6 +2529,7 @@ class NixlBaseConnectorWorker:
         block_ids_for_blocksize_post_process = defaultdict(list)
         block_ids_for_heterogeneous_attn_post_process = list[list[int]]()
         direct_device_recving = set[str]()
+        imported_gdn_blocks: dict[int, set[int]] = {}
         for req_id in done_recving:
             # clean up metadata for completed requests
             meta = self._recving_metadata.pop(req_id, None)
@@ -2535,6 +2552,9 @@ class NixlBaseConnectorWorker:
                 self.sync_recved_kv_to_device(req_id, meta)
 
             direct_device_recving.add(req_id)
+            if meta.imported_gdn_blocks:
+                for group, ids in meta.imported_gdn_blocks.items():
+                    imported_gdn_blocks.setdefault(group, set()).update(ids)
 
             # Post processing for heteroblocksize/layout, and for blocks the
             # transfer clipped. _pair_blocks records the covered
@@ -2589,6 +2609,9 @@ class NixlBaseConnectorWorker:
             self.post_process_device_kv_on_receive_heterogeneous_attn(block_ids)
 
         self._sync_device_after_direct_recv(direct_device_recving)
+        if imported_gdn_blocks:
+            assert self._gdn_trackers is not None
+            self._gdn_trackers.reset(imported_gdn_blocks)
 
         return KVConnectorTransferResults(
             finished_sending=done_sending,
@@ -3044,17 +3067,19 @@ class NixlBaseConnectorWorker:
                         f"Group {i}: unpairable SSM state slots, "
                         f"decode={num_decode_blocks} prefill={num_prefill_blocks}"
                     )
-                    num_blocks = min(num_decode_blocks, num_prefill_blocks)
                     if num_decode_blocks < num_prefill_blocks:
-                        prefill_block_ids[i] = prefill_group[-num_blocks:]
+                        start = num_prefill_blocks - num_decode_blocks
+                        prefill_block_ids[i] = prefill_group[start:]
                     else:
-                        decode_block_ids[i] = decode_block_ids[i][:num_blocks]
+                        decode_block_ids[i] = decode_block_ids[i][:num_prefill_blocks]
                 elif (
                     decode_physical_per_logical == prefill_physical_per_logical
                     and num_decode_blocks < num_prefill_blocks
                 ):
                     # Partial prefix cache hit for FA group.
-                    prefill_block_ids[i] = prefill_group[-num_decode_blocks:]
+                    prefill_block_ids[i] = prefill_group[
+                        num_prefill_blocks - num_decode_blocks :
+                    ]
                 else:
                     # TODO Handle prefix caching with different block_sizes
                     # Allocation rounding legitimately leaves up to
@@ -3337,6 +3362,7 @@ class NixlBaseConnectorWorker:
             # Drop cache references before their owners release registered
             # host memory; handshake futures may outlive model-runner shutdown.
             self.device_kv_caches = {}
+            self._gdn_trackers = None
             self.host_xfer_buffers = {}
 
     def _create_nixl_wrapper(self) -> Any:

@@ -175,6 +175,8 @@ def _mamba_components(
     layer's states, in the order of its `slice_for_tp_transfer` views."""
     components = []
     for (name, state), dtype in zip(spec.components.items(), spec.dtypes, strict=True):
+        if not spec.transfers_component(name):
+            continue
         parts = (
             state.components if isinstance(state, MultiComponentSpec) else {"": state}
         )
