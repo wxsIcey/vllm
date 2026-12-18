@@ -634,13 +634,13 @@ def pair_shards(
     groups or a state every rank holds whole), one shard to a rank: a receiver
     takes one copy, and a sender gives to every copy.
     """
+    if views.keys() != other_views.keys():
+        raise NotImplementedError(
+            f"Incompatible TP transfer components: local {list(views)}, "
+            f"remote {list(other_views)}."
+        )
     pairs: dict[int, list[tuple[torch.Tensor, torch.Tensor]]] = defaultdict(list)
     for name, view in views.items():
-        if name not in other_views:
-            raise NotImplementedError(
-                f"The other rank has no {name!r}: the two do not shard this "
-                "layer the same way."
-            )
         other_view = other_views[name]
         length = math.gcd(view.shape[_LAYER_DIM_H], other_view.shape[_LAYER_DIM_H])
         shards = view.split(length, dim=_LAYER_DIM_H)

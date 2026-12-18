@@ -88,6 +88,7 @@ from .utils import (
     expand_strided_descs,
     gdn_spec,
     make_kv_cache_group,
+    mamba_layer_spec,
     pair_groups,
     pair_locals,
     pair_remotes,
@@ -2463,6 +2464,13 @@ def _layers(n, make):
     return [entry for i in range(n) for entry in make(i)]
 
 
+def _nemotron_replay(block_size, mamba_page):
+    spec = mamba_layer_spec(
+        "mamba2-8-groups-replay", 1, "DS", block_size=block_size, geometry=(64, 64, 128)
+    )
+    return MambaManager.layer_config(replace(spec, page_size_padded=mamba_page))
+
+
 _GDN = MambaAttentionBackendEnum.GDN_ATTN
 # (block size, [(layer name, spec factory)]) per model.
 _REAL_MODELS = {
@@ -2543,6 +2551,13 @@ _REAL_MODELS = {
                 )
             ],
         ),
+    ),
+    "NVIDIA-Nemotron-3-Nano-30B-A3B-FP8-ReplaySSM": (
+        2304,
+        [
+            ("model.layers.0.mixer", _nemotron_replay),
+            ("model.layers.5.mixer.attn", _attn(2, 128)),
+        ],
     ),
     "NVIDIA-Nemotron-Nano-9B-v2": (
         1408,

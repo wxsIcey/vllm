@@ -1,8 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-"""Tests for KV cache offloading configuration."""
+"""Tests for KV connector configuration."""
 
+import json
 import sys
 
 import pytest
@@ -10,12 +11,112 @@ import pytest
 from vllm.config import (
     CacheConfig,
     KVTransferConfig,
+    ModelConfig,
     ParallelConfig,
+    SpeculativeConfig,
     VllmConfig,
 )
+from vllm.config.mamba import MambaBackendEnum
 from vllm.distributed.kv_transfer.kv_connector.factory import KVConnectorFactory
+from vllm.distributed.kv_transfer.kv_connector.v1.nixl.metadata import (
+    compute_nixl_compatibility_hash,
+)
 
 pytestmark = pytest.mark.cpu_test
+
+
+@pytest.fixture
+def nemotron(tmp_path):
+    config = dict(
+        model_type="nemotron_h",
+        architectures=["NemotronHForCausalLM"],
+        hybrid_override_pattern="M*",
+        num_hidden_layers=2,
+        mamba_num_heads=64,
+        n_groups=8,
+        num_key_value_heads=2,
+    )
+    (tmp_path / "config.json").write_text(json.dumps(config))
+    return ModelConfig(model=str(tmp_path), dtype="bfloat16", skip_tokenizer_init=True)
+
+
+def _replayssm_config(model, connector="NixlConnector", extra=None, tp=1):
+    return VllmConfig(
+        model_config=model,
+        cache_config=CacheConfig(use_replayssm=True),
+        parallel_config=ParallelConfig(
+            tensor_parallel_size=tp, distributed_executor_backend="mp"
+        ),
+        kv_transfer_config=KVTransferConfig(
+            kv_connector=connector,
+            kv_role="kv_consumer",
+            kv_connector_extra_config=extra or {},
+        ),
+    )
+
+
+@pytest.mark.parametrize(
+    "connector,extra,error",
+    [
+        ("NixlConnector", {}, None),
+        ("NixlPullConnector", {"transfer_mode": "pull"}, None),
+        ("NixlConnector", {"transfer_mode": "push"}, "NIXL pull"),
+        ("NixlPushConnector", {}, "NIXL pull"),
+        ("OffloadingConnector", {}, "NIXL pull"),
+        ("NixlConnector", {"enforce_handshake_compat": False}, "handshake"),
+    ],
+)
+def test_mamba2_replayssm_connectors(nemotron, connector, extra, error):
+    if error:
+        with pytest.raises(ValueError, match=error):
+            _replayssm_config(nemotron, connector, extra)
+    else:
+        assert _replayssm_config(nemotron, connector, extra).cache_config.use_replayssm
+
+
+def test_nixl_replayssm_rejects_gdn():
+    model = ModelConfig(model="Qwen/Qwen3.5-0.8B", skip_tokenizer_init=True)
+    with pytest.raises(ValueError, match="NemotronHForCausalLM"):
+        _replayssm_config(model)
+
+
+def test_mamba2_replayssm_group_replication(nemotron):
+    nemotron.hf_config.n_groups = 2
+    with pytest.raises(ValueError, match="n_groups"):
+        _replayssm_config(nemotron, tp=4)
+    nemotron.hf_config.n_groups = 1
+    assert _replayssm_config(nemotron, tp=4).cache_config.use_replayssm
+
+
+def test_mamba2_replayssm_handshake(nemotron):
+    config = _replayssm_config(nemotron)
+
+    def fingerprint():
+        return compute_nixl_compatibility_hash(config, "FLASH_ATTN")
+
+    expected = fingerprint()
+    config.parallel_config.tensor_parallel_size = 2
+    assert fingerprint() == expected
+    for obj, field, value in [
+        (config.cache_config, "use_replayssm", False),
+        (config.cache_config, "replayssm_buffer_len", 8),
+        (config.cache_config, "mamba_ssm_cache_dtype", "float16"),
+        (config.cache_config, "mamba_cache_dtype", "float32"),
+        (config.cache_config, "block_size", 512),
+        (config.cache_config, "mamba_block_size", 1024),
+        (config.mamba_config, "backend", MambaBackendEnum.FLASHINFER),
+        (nemotron.hf_config, "n_groups", 1),
+    ]:
+        original = getattr(obj, field)
+        setattr(obj, field, value)
+        assert fingerprint() != expected, field
+        setattr(obj, field, original)
+    config.speculative_config = SpeculativeConfig(
+        model="ngram", num_speculative_tokens=1
+    )
+    one_draft = fingerprint()
+    config.speculative_config.num_speculative_tokens = 3
+    assert one_draft != expected and one_draft != fingerprint()
 
 
 class _StubLMCacheMPConnector:

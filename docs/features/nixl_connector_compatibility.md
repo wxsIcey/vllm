@@ -67,11 +67,28 @@ what may differ.
 
 <sup>4</sup> MLA KV cache is replicated across TP workers, so heterogeneous TP works but there is no head-splitting. When P TP > D TP, only a single read is executed (redundant ranks are skipped). D TP > P TP also works.
 
-<sup>5</sup> Hybrid SSM/Mamba models (including GDN) support heterogeneous TP in both directions, provided one TP size is an integer multiple of the other and the conv state uses the DS layout (set `VLLM_SSM_CONV_STATE_LAYOUT=DS`). Mamba2 additionally requires both TP sizes to divide `n_groups`; otherwise the handshake fails.
+<sup>5</sup> Hybrid SSM/Mamba models support heterogeneous TP in both directions when one TP size divides the other. For Mamba2, each TP size must divide the Mamba head and group counts. A single group is replicated across ranks. Use `VLLM_SSM_CONV_STATE_LAYOUT=DS` for contiguous conv channel slices.
 
 <sup>6</sup> HMA (required by hybrid models) does not support different remote block sizes.
 
 ## Configuration Notes
+
+### Nemotron-H ReplaySSM with NIXL pull
+
+For `NemotronHForCausalLM`, run the [producer, consumer and proxy](nixl_connector_usage.md#basic-usage-on-the-same-host) with the same model and the following options on **both** servers.
+
+```bash
+vllm serve nvidia/NVIDIA-Nemotron-3-Nano-30B-A3B-FP8 \
+    --dtype bfloat16 --mamba-backend triton --mamba-ssm-cache-dtype float32 \
+    --use-replayssm --replayssm-buffer-len 16 --enable-prefix-caching \
+    --kv-transfer-config '{"kv_connector":"NixlPullConnector","kv_role":"kv_producer"}'
+```
+
+Use `kv_consumer` on D and distinct server and NIXL side-channel ports. `NixlConnector` in pull mode is equivalent. Keep the handshake check enabled and use PP, PCP and DCP sizes of one. Push, external connectors and KV offloading are unsupported.
+
+Match the Mamba backend, replay window, conv and SSM dtypes, speculative method and draft depth, prefix caching settings and logical block sizes. Check the resolved block sizes after hybrid page alignment, especially when TP differs. FP8 weights do not require an 8-bit SSM cache. [8-bit SSM states](automatic_prefix_caching.md#8-bit-ssm-state) include FP32 scales and cannot use KV checksums.
+
+For a prompt of N tokens, P normally computes N−1 tokens. D pulls the attention KV and the running Mamba page, then processes the last prompt token. A full prefill checkpoint has no pending replay. If the page has live history, the x, B and dt rings and their tracker travel with the checkpoint. At unequal TP sizes, NIXL splits the conv x/B/C channels separately, transfers B history by group and the other states by Mamba head, and takes one copy of the tracker per receiving rank.
 
 ### What must match between P and D
 
@@ -98,7 +115,7 @@ By default, a **compatibility hash** is checked during handshake. P and D instan
 - `tensor-parallel-size` (heterogeneous TP, subject to model restrictions above)
 - `block-size` (heterogeneous block size, subject to restrictions above)
 - Number of KV cache blocks (determined by available memory on each instance)
-- `num_speculative_tokens` (prefill and decode may use different draft depths)
+- `num_speculative_tokens` (except for Nemotron-H ReplaySSM, where draft depth affects page geometry)
 - Draft-model `attention_backend` (each instance auto-selects independently; the
   resulting KV block layout is validated at handshake time rather than via the
   compatibility hash)

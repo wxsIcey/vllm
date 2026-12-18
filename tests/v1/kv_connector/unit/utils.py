@@ -26,6 +26,7 @@ from vllm.config import (
     set_current_vllm_config,
 )
 from vllm.config.kv_transfer import KVCacheAccess
+from vllm.config.mamba import MambaBackendEnum
 from vllm.distributed import parallel_state
 from vllm.distributed.kv_transfer.kv_connector.factory import KVConnectorFactory
 from vllm.distributed.kv_transfer.kv_connector.utils import (
@@ -1118,10 +1119,10 @@ def remote_stage(worker: Any, engine_id: str, pp_rank: int = 0) -> "_RemoteStage
 
 
 def transfer_kv(
-    src_spec: AttentionSpec,
+    src_spec: KVCacheSpec,
     src_caches: list[tuple[torch.Tensor, torch.Tensor]],
     src_tp: int,
-    dst_spec: AttentionSpec,
+    dst_spec: KVCacheSpec,
     dst_cache: tuple[torch.Tensor, torch.Tensor],
     dst_tp: int,
     dst_rank: int,
@@ -1165,7 +1166,12 @@ def rank_kv_heads(tp_rank: int, tp_size: int, total_num_kv_heads: int) -> range:
 def _mamba_layer_spec(layer_cls: Any):
     def build(*, conv_dim: int = 0, **kwargs) -> MambaSpec:
         spec, layout = MambaSpec(**kwargs), "SD" if conv_dim else "DS"
-        layer = MagicMock(spec=layer_cls, model_n_groups=1)
+        layer = MagicMock(
+            spec=layer_cls,
+            model_n_groups=1,
+            use_replayssm=False,
+            ssm_state_quantized=False,
+        )
         with (
             patch.object(MambaBase, "get_kv_cache_spec", return_value=spec),
             patch.object(mamba_utils, "get_conv_state_layout", return_value=layout),
@@ -1187,19 +1193,35 @@ gdn_spec = _mamba_layer_spec(GatedDeltaNetAttention)
 MAMBA_LAYERS: dict[str, tuple[list[tuple[int, bool]], tuple[int, ...] | None]] = {
     "mamba2-1-group": ([(8, False), (4, True), (4, True)], (4, 2, 4)),
     "mamba2-4-groups": ([(8, False), (16, False), (16, False)], (4, 2, 4)),
+    "mamba2-1-group-replay": ([(8, False), (4, True), (4, True)], (4, 2, 4)),
+    "mamba2-4-groups-replay": ([(8, False), (16, False), (16, False)], (4, 2, 4)),
     "linear-attention": ([], (4, 2, 2)),
     "short-conv": ([(8, False)], None),
 }
 _MAMBA_CONV_STATES = 3
 
 
-def mamba_layer_spec(name: str, tp_size: int, conv_layout: str) -> MambaSpec:
+def mamba_layer_spec(
+    name: str,
+    tp_size: int,
+    conv_layout: str,
+    *,
+    scaled: bool = False,
+    block_size: int = 16,
+    geometry: tuple[int, int, int] = (4, 2, 4),
+) -> MambaSpec:
     """The spec that the real layer of `MAMBA_LAYERS[name]` declares for its
     state on a rank of `tp_size`."""
-    vllm_config = create_vllm_config()
+    vllm_config = create_vllm_config(block_size=block_size)
     cache_config = vllm_config.cache_config
     cache_config.mamba_block_size = cache_config.block_size
-    cache_config.mamba_ssm_cache_dtype = "float32"
+    cache_config.use_replayssm = name.endswith("-replay")
+    cache_config.mamba_ssm_cache_dtype = "int8" if scaled else "float32"
+    num_heads, head_dim, state_size = geometry
+    if cache_config.use_replayssm:
+        vllm_config.model_config.dtype = torch.bfloat16
+    if scaled:
+        vllm_config.mamba_config.backend = MambaBackendEnum.FLASHINFER
     prefix = "model.layers.0.mixer"
     configs = {
         "model_config": vllm_config.model_config,
@@ -1226,14 +1248,14 @@ def mamba_layer_spec(name: str, tp_size: int, conv_layout: str) -> MambaSpec:
         else:
             layer = MambaMixer2(
                 hidden_size=8,
-                ssm_state_size=4,
+                ssm_state_size=state_size,
                 conv_kernel_size=_MAMBA_CONV_STATES + 1,
-                intermediate_size=8,
+                intermediate_size=num_heads * head_dim,
                 use_conv_bias=True,
                 use_bias=False,
                 n_groups=int(name.split("-")[1]),
-                num_heads=4,
-                head_dim=2,
+                num_heads=num_heads,
+                head_dim=head_dim,
                 **configs,
             )
         return layer.get_kv_cache_spec(vllm_config)
@@ -1265,7 +1287,15 @@ def mamba_rank_pages(
         conv = torch.cat([shard((dim, *content), rep) for dim, rep in conv_parts], 1)
         states.append(conv if conv_layout == "DS" else conv.transpose(1, 2))
     if temporal_shape is not None:
-        states.append(shard((*temporal_shape, spec.dtypes[-1].itemsize)))
+        states.append(shard((*temporal_shape, spec.dtypes[len(states)].itemsize)))
+    if name.endswith("-replay"):
+        for i, (shape, dtype) in enumerate(zip(spec.shapes[2:-1], spec.dtypes[2:-1])):
+            replicated = i == 1 and conv_parts[1][1]
+            count = shape[0] if replicated else shape[0] * tp_size
+            states.append(shard((count, *shape[1:], dtype.itemsize), replicated))
+        tracker = torch.zeros(num_blocks, 2, dtype=torch.int32)
+        tracker[1::3, 0] = 3  # Unflushed Triton ring between empty and flushed pages.
+        states.append(tracker.view(torch.uint8))
     return spec, torch.cat([state.flatten(1) for state in states], dim=1)
 
 

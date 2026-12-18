@@ -1156,6 +1156,9 @@ class MambaMixer2(MambaBase, PluggableLayer):
                     cu_seqlens=query_start_loc_p,
                     recurrent_rows=checkpoint_chunk_idx,
                 )
+                slots = attn_metadata.replayssm_checkpoint_slots
+                if slots is not None:
+                    self.kv_cache[-1].index_fill_(0, slots, 0)
                 if not ssm_state_quantized:
                     ssm_state[state_indices_tensor_p] = final_states
             if ssm_state_quantized:
@@ -1437,17 +1440,26 @@ class MambaMixer2(MambaBase, PluggableLayer):
 
     def get_kv_cache_spec(self, vllm_config: VllmConfig) -> MambaSpec:
         spec = super().get_kv_cache_spec(vllm_config)
-        if len(spec.shapes) != 2:
-            return spec
         # The conv state is `x | B | C`, with `x` as long as the
         # `[heads, head_dim, state]` temporal state's heads.
-        conv, temporal = spec.shapes
+        conv, temporal = spec.shapes[:2]
         x = temporal[0] * temporal[1]
         groups = (conv[0 if is_conv_state_dim_first() else 1] - x) // 2
+        extra_states: tuple[tuple[str, int | None], ...] = ()
+        if self.ssm_state_quantized:
+            extra_states = (("ssm_scale", None),)
+        if self.use_replayssm:
+            extra_states += (
+                ("x_cache", None),
+                ("B_cache", self.model_n_groups),
+                ("dt_cache", None),
+                ("tracker", 1),
+            )
         return create_conv_temporal_state_spec(
             spec,
             {"x": x, "B": groups, "C": groups},
             conv_part_max_tp_shards=dict.fromkeys("BC", self.model_n_groups),
+            extra_states=extra_states,
         )
 
     @property

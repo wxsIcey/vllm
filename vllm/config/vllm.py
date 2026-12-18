@@ -4360,18 +4360,50 @@ class VllmConfig:
                         f"({query_len}); got "
                         f"{self.cache_config.replayssm_buffer_len}"
                     )
+        transfer = self.kv_transfer_config
         if (
-            self.kv_transfer_config is not None
-            and self.kv_transfer_config.is_kv_transfer_instance
+            transfer is not None
+            and transfer.is_kv_transfer_instance
             # A KDA RecoverSSM request's state is its conv and SSM state in the
             # stock Mamba page (the verify records are kept outside the KV
             # cache), so KV connectors transfer it as usual.
             and not self.cache_config.use_kda_recoverssm
         ):
-            raise ValueError(
-                "--use-replayssm is incompatible with KV connectors "
-                "(P/D disaggregation, KV cache offload)"
-            )
+            if (
+                self.model_config is None
+                or self.model_config.architecture != "NemotronHForCausalLM"
+                or transfer.kv_connector not in ("NixlConnector", "NixlPullConnector")
+                or transfer.kv_connector_module_path is not None
+                or transfer.get_from_extra_config("transfer_mode", "pull") != "pull"
+            ):
+                raise ValueError(
+                    "--use-replayssm is incompatible with KV connectors except "
+                    "NIXL pull for NemotronHForCausalLM"
+                )
+            if not transfer.get_from_extra_config("enforce_handshake_compat", True):
+                raise ValueError(
+                    "ReplaySSM requires NIXL handshake compatibility checks"
+                )
+            if (
+                self.parallel_config.pipeline_parallel_size != 1
+                or self.parallel_config.prefill_context_parallel_size != 1
+                or self.parallel_config.decode_context_parallel_size != 1
+            ):
+                raise ValueError("NIXL ReplaySSM requires PP=PCP=DCP=1")
+            if (
+                transfer.enable_kv_checksum
+                and self.cache_config.mamba_ssm_cache_dtype
+                in QUANTIZED_MAMBA_SSM_DTYPES
+            ):
+                raise ValueError("KV checksums do not support 8-bit Mamba states")
+            tp = self.parallel_config.tensor_parallel_size
+            hf = self.model_config.hf_config
+            if hf.mamba_num_heads % tp or (hf.n_groups != 1 and hf.n_groups % tp):
+                raise ValueError(
+                    f"NIXL ReplaySSM requires TP {tp} to divide mamba_num_heads "
+                    f"({hf.mamba_num_heads}) and n_groups ({hf.n_groups}) "
+                    "unless the single group is replicated"
+                )
         return self
 
 

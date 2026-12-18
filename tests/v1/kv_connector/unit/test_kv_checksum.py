@@ -63,7 +63,7 @@ from vllm.v1.kv_cache_interface import (
 )
 from vllm.v1.outputs import KVConnectorOutput, ModelRunnerOutput
 
-from .utils import MAMBA_LAYERS, mamba_rank_pages
+from .utils import MAMBA_LAYERS, mamba_layer_spec, mamba_rank_pages
 
 # KV checksums are computed by a Triton kernel, on CUDA, ROCm or XPU.
 _NEEDS_TRITON = pytest.mark.skipif(
@@ -1038,6 +1038,16 @@ def test_mamba_fingerprint_identifies_the_global_states():
     assert fingerprint(2, tp_replicated=True) == fingerprint(tp_replicated=True)
 
 
+@pytest.mark.cpu_test
+@pytest.mark.parametrize("name", ["mamba2-1-group-replay", "mamba2-4-groups-replay"])
+def test_mamba2_replayssm_fingerprint(name):
+    reference = mamba_layer_spec(name, 1, "SD")
+    sharded = mamba_layer_spec(name, 4, "DS")
+    assert _group_fingerprint(
+        _group(reference, _mamba_name(0)), 1
+    ) == _group_fingerprint(_group(sharded, _mamba_name(0)), 4)
+
+
 @_NEEDS_TRITON
 @pytest.mark.parametrize("conv_layout", ["DS", "SD"])
 @pytest.mark.parametrize("name", list(MAMBA_LAYERS))
@@ -1066,7 +1076,8 @@ def test_mamba_layers_match_across_tp_and_conv_layout(name, conv_layout):
     for tp_size in (1, 2, 4):
         total, fingerprint, checks = records(tp_size, conv_layout)
         assert (total, fingerprint) == (expected, expected_fingerprint)
-        assert len(checks) == (tp_size if name == "mamba2-1-group" else 1)
+        replicated = name == "mamba2-1-group" or name.endswith("-replay")
+        assert len(checks) == (tp_size if replicated else 1)
         assert all(check[0] == expected for check in checks)
 
 

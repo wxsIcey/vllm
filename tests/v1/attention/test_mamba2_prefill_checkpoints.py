@@ -77,17 +77,23 @@ def _create_mamba2_builder(
     enable_prefix_caching: bool = True,
     num_prefill_checkpoint_blocks: int = 1,
     prefill_checkpoint_alignment: int | None = 1,
+    use_replayssm: bool = False,
 ) -> Mamba2AttentionMetadataBuilder:
     vllm_config = create_vllm_config(
         model_name="Qwen/Qwen3.5-0.8B", block_size=MAMBA_BLOCK_SIZE
     )
     vllm_config.cache_config.enable_prefix_caching = enable_prefix_caching
+    vllm_config.cache_config.use_replayssm = use_replayssm
     # get_mamba_chunk_size() reads `mamba_chunk_size` then `chunk_size`.
     vllm_config.model_config.hf_text_config.mamba_chunk_size = CHUNK_SIZE
     spec = MambaSpec(
         block_size=MAMBA_BLOCK_SIZE,
-        shapes=((16, 64),),
-        dtypes=(torch.float16,),
+        shapes=((16, 3), (4, 2, 4), (4, 16, 2), (1, 16, 4), (4, 16), (2,))
+        if use_replayssm
+        else ((16, 64),),
+        dtypes=(torch.float16,) * 4 + (torch.float32, torch.int32)
+        if use_replayssm
+        else (torch.float16,),
     )
     register_mamba_layers(
         vllm_config,
@@ -150,6 +156,20 @@ def test_builder_emits_one_checkpoint_entry_per_prefill_row():
     # also proves the chunk split actually landed on the checkpoint.
     ckpt_chunk = meta.checkpoint_chunk_idx[0]
     assert meta.cu_chunk_seqlen_p[ckpt_chunk + 1].item() == 768
+
+
+def test_replayssm_resets_only_exported_checkpoints():
+    meta = _build(
+        _create_mamba2_builder(use_replayssm=True),
+        seq_lens=[900, 100, 600],
+        query_lens=[900, 100, 600],
+        checkpoints={0: (768, 4), 2: (512, 2)},
+    )
+    slots = meta.replayssm_checkpoint_slots
+    assert slots is not None
+    trackers = torch.full((5, 2), 7, dtype=torch.int32)
+    trackers.index_fill_(0, slots, 0)
+    assert trackers.tolist() == [[7, 7], [7, 7], [0, 0], [7, 7], [0, 0]]
 
 
 def test_builder_uses_distinct_checkpoint_blocks_per_group():

@@ -8,6 +8,8 @@ have written itself, for prefill/decode engines with different TP sizes and
 layouts.
 """
 
+from dataclasses import replace
+
 import pytest
 import torch
 
@@ -15,6 +17,7 @@ from tests.v1.kv_connector.unit.utils import (
     MAMBA_LAYERS,
     gdn_spec,
     mamba2_spec,
+    mamba_layer_spec,
     mamba_rank_pages,
     transfer_kv,
 )
@@ -213,7 +216,7 @@ def test_hetero_tp_transfer_assembles_decode_mamba_state(p_tp, d_tp, spec_cls):
         assert torch.equal(d_page[0], expected)
 
 
-@pytest.mark.parametrize("p_tp,d_tp", [(1, 2), (2, 1), (4, 2), (2, 4)])
+@pytest.mark.parametrize("p_tp,d_tp", [(1, 2), (2, 1), (4, 2), (2, 4), (2, 2)])
 @pytest.mark.parametrize("name", list(MAMBA_LAYERS))
 def test_hetero_tp_transfer_assembles_real_layer_states(p_tp, d_tp, name):
     """The components that real layers declare let a decode rank assemble its
@@ -234,6 +237,90 @@ def test_hetero_tp_transfer_assembles_real_layer_states(p_tp, d_tp, name):
             p_pages[0][0], [c for _, c in p_pages], p_tp, d_spec, d_cache, d_tp, d_rank
         )
         assert torch.equal(d_cache[0], expected)
+
+
+@pytest.mark.parametrize("layout", ["DS", "SD"])
+@pytest.mark.parametrize(
+    "name,scaled",
+    [
+        ("mamba2-4-groups", False),
+        ("mamba2-4-groups-replay", False),
+        ("mamba2-1-group-replay", True),
+    ],
+)
+def test_mamba2_components_preserve_page_layout(name, scaled, layout):
+    spec = mamba_layer_spec(name, 2, layout, scaled=scaled, geometry=(4, 64, 128))
+    plain = replace(spec, component_specs=())
+    assert spec.page_size_bytes == plain.page_size_bytes
+    stride = (plain.page_size_bytes + 15) // 16 * 16
+    pages = torch.empty(2, 1, 1, stride, dtype=torch.int8)
+    for view, original in zip(
+        spec.split_states(pages), plain.split_states(pages), strict=True
+    ):
+        assert view.shape == original.shape and view.dtype == original.dtype
+        assert view.stride() == original.stride()
+        assert view.data_ptr() == original.data_ptr()
+        assert view.data_ptr() % view.element_size() == 0
+    if scaled:
+        assert spec.dtypes[2] == torch.float32
+        assert spec.components["ssm_scale"].num_heads == spec.shapes[1][0]
+        for component in ("temporal", "x_cache", "B_cache"):
+            assert spec.split(pages)[component].storage_offset() % 16 == 0
+
+
+@pytest.mark.parametrize("p_tp,d_tp", [(1, 2), (2, 1)])
+def test_mamba2_scaled_replay_transfer(p_tp, d_tp):
+    """Reshard scales and wrapped rings, replacing stale data in reused slots."""
+    name = "mamba2-1-group-replay"
+
+    def spec(tp, layout):
+        return mamba_layer_spec(name, tp, layout, scaled=True, geometry=(4, 64, 128))
+
+    src, dst, global_spec = spec(p_tp, "DS"), spec(d_tp, "SD"), spec(1, "DS")
+    generator = torch.Generator().manual_seed(42)
+    pages = torch.randint(
+        -128,
+        128,
+        (NUM_BLOCKS, 1, 1, global_spec.page_size_bytes),
+        dtype=torch.int8,
+        generator=generator,
+    )
+    conv, ssm, scale, x, b, dt, tracker = global_spec.split_states(pages)
+    tracker.copy_(torch.tensor([[0, 0], [16, 3], [4, 1]]))
+
+    def rank_page(tp, rank, dim_first):
+        def shard(t):
+            return t.chunk(tp, dim=1)[rank]
+
+        conv_x, bc = conv.split([256, 256], dim=1)
+        local = torch.cat([shard(conv_x), bc], dim=1)
+        states = [
+            local if dim_first else local.transpose(1, 2),
+            shard(ssm),
+            shard(scale),
+            shard(x),
+            b,
+            shard(dt),
+            tracker,
+        ]
+        raw = torch.cat([s.contiguous().flatten(1).view(torch.int8) for s in states], 1)
+        return raw.flatten(), raw[:, None, None]
+
+    sources = [rank_page(p_tp, rank, True) for rank in range(p_tp)]
+    for rank in range(d_tp):
+        expected, _ = rank_page(d_tp, rank, False)
+        raw = torch.full_like(expected, -1)
+        cache = raw, raw.view(NUM_BLOCKS, 1, 1, -1)
+        transfer_kv(src, sources, p_tp, dst, cache, d_tp, rank)
+        assert torch.equal(raw, expected)
+
+
+def test_mamba2_rejects_one_sided_replay():
+    plain = _views(mamba_layer_spec("mamba2-4-groups", 1, "DS"))
+    replay = _views(mamba_layer_spec("mamba2-4-groups-replay", 1, "DS"))
+    for local, remote in [(plain, replay), (replay, plain)]:
+        with pytest.raises(NotImplementedError, match="tracker"):
+            pair_shards(local, 1, 0, remote, 1, receiving=True)
 
 
 def test_mamba_spec_without_tp_layout_transfers_only_whole_pages():

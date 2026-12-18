@@ -21,6 +21,7 @@ from vllm.v1.attention.backends.mamba_attn import (
     BaseMambaAttentionMetadata,
     BaseMambaAttentionMetadataBuilder,
 )
+from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
 from vllm.v1.kv_cache_interface import KVCacheSpec, MambaSpec
 
 
@@ -126,6 +127,7 @@ class Mamba2AttentionMetadata(BaseMambaAttentionMetadata):
     # index selects the varlen_states row holding the checkpoint state.
     checkpoint_chunk_idx: torch.Tensor | None = None
     checkpoint_meta: MambaPrefillCheckpointMetadata | None = None
+    replayssm_checkpoint_slots: torch.Tensor | None = None
 
 
 class Mamba2AttentionMetadataBuilder(
@@ -178,6 +180,7 @@ class Mamba2AttentionMetadataBuilder(
         last_chunk_indices_p = None
         checkpoint_chunk_idx = None
         checkpoint_meta = None
+        replayssm_checkpoint_slots = None
         prep_initial_states = False
 
         # Compute seq_idx for prefill only
@@ -205,6 +208,20 @@ class Mamba2AttentionMetadataBuilder(
                 # The host offsets place a chunk boundary on the checkpoint.
                 checkpoint_offsets_p = checkpoint.offsets
                 checkpoint_meta = checkpoint
+                if self.use_replayssm:
+                    # Detached checkpoints bypass the live tracker reset.
+                    checkpoints = common_attn_metadata.mamba_prefill_checkpoints
+                    assert checkpoints is not None
+                    slots = [
+                        slot
+                        for row, (offset, slot) in checkpoints.items()
+                        if first <= row < common.num_reqs
+                        and offset > 0
+                        and slot != NULL_BLOCK_ID
+                    ]
+                    replayssm_checkpoint_slots = async_tensor_h2d(
+                        slots, dtype=torch.int64, device=checkpoint.state_indices.device
+                    )
 
             (
                 cu_chunk_seqlen_p,
@@ -227,6 +244,7 @@ class Mamba2AttentionMetadataBuilder(
             last_chunk_indices_p=last_chunk_indices_p,
             checkpoint_chunk_idx=checkpoint_chunk_idx,
             checkpoint_meta=checkpoint_meta,
+            replayssm_checkpoint_slots=replayssm_checkpoint_slots,
         )
 
     def update_block_table(

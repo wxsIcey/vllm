@@ -195,6 +195,7 @@ def get_nixl_compatibility_factors(
     - KV cache format (dtype, sliding window)
     - Attention backend
     - EAGLE/MTP configuration that affects transferred state
+    - Mamba2 ReplaySSM page geometry and tracker semantics, when enabled
     - Transfer mode (push vs pull)
     - Push mode: the Mamba checkpoint backoff, when enabled
 
@@ -202,9 +203,8 @@ def get_nixl_compatibility_factors(
     connectors use incompatible transfer protocols; a push connector and a
     pull connector must never complete a handshake with each other.
 
-    Note: Factors like tensor_parallel_size, block_size, and kv_cache_layout
-    are validated at runtime in validate_remote_agent_handshake and are not
-    included in this hash to support heterogeneous deployments.
+    TP size and physical layouts are validated at runtime. ReplaySSM also
+    requires matching logical block boundaries for checkpoint flushes.
 
     Note - the set of factors are likely to evolve significantly over
     time to be more or less permissive.
@@ -239,6 +239,27 @@ def get_nixl_compatibility_factors(
         # push (WRITE) and pull (READ) connectors are protocol-incompatible
         "transfer_mode": transfer_mode,
     }
+    if cache_config.use_replayssm and not cache_config.use_kda_recoverssm:
+        hf = model_config.hf_config
+        spec = vllm_config.speculative_config
+        factors["replayssm"] = {
+            "backend": vllm_config.mamba_config.backend.value,
+            "buffer_len": cache_config.replayssm_buffer_len,
+            "conv_dtype": cache_config.mamba_cache_dtype,
+            "ssm_dtype": cache_config.mamba_ssm_cache_dtype,
+            "block_size": cache_config.block_size,
+            "mamba_block_size": cache_config.mamba_block_size,
+            "prefix_caching": cache_config.enable_prefix_caching,
+            "prefix_match_unit": cache_config.prefix_match_unit,
+            "spec_method": spec.method if spec else None,
+            "num_speculative_tokens": vllm_config.num_speculative_tokens,
+            "layers": hf.hybrid_override_pattern,
+            "heads": hf.mamba_num_heads,
+            "head_dim": hf.mamba_head_dim,
+            "groups": hf.n_groups,
+            "state_size": hf.ssm_state_size,
+            "conv_kernel": hf.conv_kernel,
+        }
     # Push mode registers the decoder's blocks at the cut it mirrors before the
     # prefiller computes, so both must agree on the Mamba checkpoint backoff
     # (pull mode follows the prefiller's count). Off, the hash is unchanged.
