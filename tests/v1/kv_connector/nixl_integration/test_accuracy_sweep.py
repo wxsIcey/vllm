@@ -147,6 +147,25 @@ HYBRID_SSM_CONFIGS = [
         },
         id="gdn-qwen3.5-mtp",
     ),
+    pytest.param(
+        {
+            **QWEN35,
+            "VLLM_SERVE_EXTRA_ARGS": "--no-enable-prefix-caching",
+            "DECODER_EXTRA_ARGS": "--use-replayssm",
+        },
+        id="gdn-qwen3.5-decode-replayssm-no-apc-p-tp1-d-tp1",
+    ),
+    pytest.param(
+        {
+            **QWEN35,
+            "KV_CONNECTOR": "NixlPushConnector",
+            "PREFILLER_TP_SIZE": "1",
+            "DECODER_TP_SIZE": "2",
+            "VLLM_SERVE_EXTRA_ARGS": "--enable-prefix-caching",
+            "DECODER_EXTRA_ARGS": "--use-replayssm",
+        },
+        id="push-gdn-qwen3.5-decode-replayssm-p-tp1-d-tp2",
+    ),
 ]
 
 # gemma3 does not work with FlashInfer.
