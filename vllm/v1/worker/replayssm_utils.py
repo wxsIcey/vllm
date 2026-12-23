@@ -19,11 +19,11 @@ def assign_replayssm_decode_planners(
     kv_cache_config: KVCacheConfig,
     forward_context: Mapping[str, Any],
     request_trackers: torch.Tensor | None = None,
-) -> None:
-    """Bind each group's decode planner, request trackers and FlashInfer seeds."""
+) -> list[int]:
+    """Bind decode planners and trackers and return their KV cache group IDs."""
     seeded: list[str] = []
-    tracker_idx = 0
-    for group in kv_cache_config.kv_cache_groups:
+    group_ids: list[int] = []
+    for gid, group in enumerate(kv_cache_config.kv_cache_groups):
         names = [
             name
             for name in group.layer_names
@@ -34,12 +34,12 @@ def assign_replayssm_decode_planners(
             continue
         layers = [forward_context[name] for name in names]
         if request_trackers is not None:
-            tracker = request_trackers[:, tracker_idx]
-            tracker_idx += 1
+            tracker = request_trackers[:, len(group_ids)]
             for layer in layers:
                 rings = layer.request_replay_buffers
                 assert rings is not None
                 layer.request_replay_buffers = (*rings[:3], tracker)
+        group_ids.append(gid)
         for layer in layers:
             layer._plans_replayssm_decode = False
         # Triton plans each decode step in the group's first executed layer.
@@ -52,6 +52,7 @@ def assign_replayssm_decode_planners(
             and layer.mamba_config.enable_stochastic_rounding
         )
     _bind_replayssm_rand_seeds(forward_context, seeded)
+    return group_ids
 
 
 def _bind_replayssm_rand_seeds(

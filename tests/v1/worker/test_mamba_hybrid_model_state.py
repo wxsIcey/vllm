@@ -18,7 +18,7 @@ from tests.v1.attention.utils import (
     create_vllm_config,
     register_mamba_layers,
 )
-from vllm.config import SpeculativeConfig
+from vllm.config import KVTransferConfig, SpeculativeConfig
 from vllm.config.compilation import CUDAGraphMode
 from vllm.config.mamba import MambaBackendEnum
 from vllm.model_executor.layers.mamba.mamba_mixer2 import MambaMixer2
@@ -449,6 +449,35 @@ def test_gdn_request_replay_layout_and_slot_reuse(dist_init, num_spec):
     with pytest.raises(ValueError, match="local prefix"):
         state.add_request(idx, data)
     assert trackers[idx].tolist() == [9, 9]
+
+
+def test_gdn_replayssm_nixl_checkpoint_without_prefix_caching(dist_init):
+    from array import array
+
+    from vllm.v1.core.sched.output import NewRequestData
+    from vllm.v1.worker.gpu.block_table import BlockTables
+
+    config, cache, state, (layer, other, _) = _gdn_request_layers(0, DEVICE)
+    config.kv_transfer_config = KVTransferConfig(
+        kv_connector="NixlConnector", kv_role="kv_consumer"
+    )
+    state.initialize_kv_cache(cache, BlockTables([64, 64], 2, 128, [1, 1], DEVICE))
+    # No prefix cache or speculative decoding, so no Mamba copy context.
+    # Both groups must hold the imported state in column zero.
+    prompt = [1] * 70
+    blocks = (array("i", [2]), array("i", [3]))
+    req = NewRequestData("remote", prompt, [], None, None, blocks, 69, None, prompt)
+    trackers = [m.replayssm_buffers[-1] for m in (layer, other)]
+    for tracker in trackers:
+        tracker.fill_(7)
+    state.add_request(1, req)
+    for tracker in trackers:
+        assert tracker.tolist() == [[7, 7], [0, 0]]
+    blocks[1][0] = 0
+    with pytest.raises(ValueError, match="NIXL checkpoint"):
+        state.add_request(0, req)
+    for tracker in trackers:
+        assert tracker[0].tolist() == [7, 7]
 
 
 @pytest.mark.skipif(not current_platform.is_cuda(), reason="Requires CUDA")
