@@ -236,6 +236,8 @@ def init_attn_backend(
         group_order: list[tuple[tuple[str, str], KVCacheSpec, int]] = []
 
         for layer_name in layer_names:
+            if not attn_layers[layer_name].needs_attn_metadata:
+                continue
             attn_backend = attn_layers[layer_name].get_attn_backend()
             if (
                 envs.VLLM_BATCH_INVARIANT
