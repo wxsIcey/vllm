@@ -18,10 +18,10 @@ after the first `n` cached rows is
 
 so a verify step reads `h0` and the short history and writes only the new rows.
 
-The rings are the `(d, k, g)` tensors of the GDN ReplaySSM page, head-major as for
+The rings are the `(d, k, g)` tensors of GDN ReplaySSM, head-major as for
 standard decode (`d_cache [HV, R, V]`, `k_cache [H, R, K]`, `g_cache [HV, R]`), but
 `g` holds the cumulative log-decay `G` instead of per-token gates. Ring and trackers
-follow the Mamba2 ReplaySSM contract (`replayssm_utils`): per physical state slot,
+follow the Mamba2 ReplaySSM contract (`replayssm_utils`): per request,
 `ring_start` is the oldest live row and `num_committed` the number of accepted rows
 since the checkpoint; rows live at `(ring_start + j) % R` with `R = B + 1 + T`. A
 verify step of `q` tokens appends its rows after the committed ones. If
@@ -48,6 +48,27 @@ LO_SCALE = tl.constexpr(2048.0)
 LO_UNSCALE = tl.constexpr(1.0 / 2048.0)
 
 
+# Mixed batches offset both index views; each program only accesses scalars.
+@triton.jit(
+    do_not_specialize=["stride_state", "stride_cursor"],
+    do_not_specialize_on_alignment=["cursors", "state_indices", "request_indices"],
+)
+def reset_gdn_replay_cursors(
+    cursors,
+    state_indices,
+    request_indices,
+    stride_state,
+    stride_cursor,
+    num_states,
+    num_requests,
+):
+    row = tl.program_id(0)
+    state = tl.load(state_indices + row * stride_state)
+    req = tl.load(request_indices + row).to(tl.int64)
+    valid = (state > 0) & (state < num_states) & (req >= 0) & (req < num_requests)
+    tl.store(cursors + req * stride_cursor, 0, mask=valid)
+
+
 @triton.jit
 def _split_hi_lo(x, DOT_DTYPE: tl.constexpr):
     hi = x.to(DOT_DTYPE)
@@ -72,6 +93,11 @@ def _gdn_replayssm_verify_kernel(
     ring_start,
     num_committed,
     slot_indices,
+    ring_indices,
+    request_indices,
+    num_states,
+    num_rings,
+    num_requests,
     cu_seqlens,
     out,
     stride_slot_indices,
@@ -126,16 +152,23 @@ def _gdn_replayssm_verify_kernel(
     mask_t = o_t < n_tok
     p_out = out + ((bos + o_t[:, None]) * HV + i_hv) * V + o_v[None, :]
 
-    if slot == PAD_SLOT_ID:
+    ring_slot = tl.load(ring_indices + i_n).to(tl.int64)
+    req = tl.load(request_indices + i_n).to(tl.int64)
+    if (
+        (slot <= PAD_SLOT_ID)
+        | (slot >= num_states)
+        | (ring_slot <= PAD_SLOT_ID)
+        | (ring_slot >= num_rings)
+        | (req < 0)
+        | (req >= num_requests)
+    ):
         tl.store(
             p_out, tl.zeros([BT, BV], dtype=out.dtype.element_ty), mask=mask_t[:, None]
         )
         return
 
-    # The trackers are page-strided views (the in-page ring trackers); `slot`
-    # is int64, so the offsets are too.
-    start = tl.load(ring_start + slot * stride_ring_start)
-    committed = tl.load(num_committed + slot * stride_num_committed)
+    start = tl.load(ring_start + req * stride_ring_start)
+    committed = tl.load(num_committed + req * stride_num_committed)
     # h0 tile as [K, BV] (the cache stores [HV, V, K]).
     p_h0 = (
         state
@@ -168,9 +201,9 @@ def _gdn_replayssm_verify_kernel(
     is_hist = o_hist < committed
     hist_rows = ((start + o_hist) % R).to(tl.int64)
 
-    d_base = d_cache + slot * stride_d_slot + i_hv * R * V
-    k_base = k_cache + slot * stride_k_slot + i_h * R * K
-    g_base = g_cache + slot * stride_g_slot + i_hv * R
+    d_base = d_cache + ring_slot * stride_d_slot + i_hv * R * V
+    k_base = k_cache + ring_slot * stride_k_slot + i_h * R * K
+    g_base = g_cache + ring_slot * stride_g_slot + i_hv * R
 
     # All BH rows are in the ring (modulo R), so read them unmasked and zero
     # the ones past the committed rows (they may hold anything). g_start, the
@@ -340,6 +373,11 @@ def _gdn_replayssm_verify_fp32_kernel(
     ring_start,
     num_committed,
     slot_indices,
+    ring_indices,
+    request_indices,
+    num_states,
+    num_rings,
+    num_requests,
     cu_seqlens,
     out,
     stride_slot_indices,
@@ -395,22 +433,31 @@ def _gdn_replayssm_verify_fp32_kernel(
     p_out = out + ((bos + o_t[:, None]) * HV + i_hv) * V + o_v[None, :]
 
     slot = tl.load(slot_indices + i_n * stride_slot_indices).to(tl.int64)
-    if slot == PAD_SLOT_ID:
+    ring_slot = tl.load(ring_indices + i_n).to(tl.int64)
+    req = tl.load(request_indices + i_n).to(tl.int64)
+    if (
+        (slot <= PAD_SLOT_ID)
+        | (slot >= num_states)
+        | (ring_slot <= PAD_SLOT_ID)
+        | (ring_slot >= num_rings)
+        | (req < 0)
+        | (req >= num_requests)
+    ):
         tl.store(
             p_out, tl.zeros([BT, BV], dtype=out.dtype.element_ty), mask=mask_t[:, None]
         )
         return
 
-    start = tl.load(ring_start + slot * stride_ring_start)
-    committed = tl.load(num_committed + slot * stride_num_committed)
+    start = tl.load(ring_start + req * stride_ring_start)
+    committed = tl.load(num_committed + req * stride_num_committed)
     flush = (committed + n_tok) > LOGICAL_WINDOW
     is_hist = o_hist < committed
     hist_rows = ((start + o_hist) % R).to(tl.int64)
     last_row = ((start + committed - 1 + R) % R).to(tl.int64)
 
-    d_base = d_cache + slot * stride_d_slot + i_hv * R * V
-    k_base = k_cache + slot * stride_k_slot + i_h * R * K
-    g_base = g_cache + slot * stride_g_slot + i_hv * R
+    d_base = d_cache + ring_slot * stride_d_slot + i_hv * R * V
+    k_base = k_cache + ring_slot * stride_k_slot + i_h * R * K
+    g_base = g_cache + ring_slot * stride_g_slot + i_hv * R
     b_Gh = tl.load(g_base + hist_rows, mask=is_hist, other=0.0)
     g_start = tl.load(g_base + last_row, mask=committed > 0, other=0.0)
 
@@ -518,7 +565,7 @@ def _gdn_replayssm_verify_fp32_kernel(
         b_beta[:, None] * b_kk * new_decay,
         0.0,
     )
-    # Forward substitution on the strictly lower T x T system (T <= 4).
+    # Forward substitution on the strictly lower T x T system.
     b_D = tl.zeros([BT, BV], dtype=tl.float32)
     for row in range(T):
         row_mask = o_t == row
@@ -617,6 +664,8 @@ def gdn_replayssm_verify(
     max_query_len: int,
     logical_window: int,
     scale: float,
+    ring_indices: torch.Tensor,
+    request_indices: torch.Tensor,
 ) -> None:
     """Verify `cu_seqlens.numel() - 1` speculative rows against their checkpoints.
 
@@ -626,16 +675,18 @@ def gdn_replayssm_verify(
         b: `[tokens, HV]` raw beta gate (row stride allowed).
         A_log: `[HV]` log decay rate.
         dt_bias: `[HV]` decay bias.
-        state: `[slots, HV, V, K]` checkpoints (fp32, bf16 or fp16), updated in
+        state: `[pages, HV, V, K]` checkpoints (fp32, bf16 or fp16), updated in
             place on a checkpoint flush.
         d_cache: `[slots, HV, R, V]` solved updates in the SSM state dtype.
         k_cache: `[slots, H, R, K]` normalized keys, same dtype as `d_cache`.
         g_cache: `[slots, HV, R]` fp32 cumulative log-decay.
-        ring_start: `[slots]` int32 oldest live ring row (read only); may be a
-            strided view (the in-page ring trackers).
-        num_committed: `[slots]` int32 accepted rows since the checkpoint
+        ring_start: `[requests]` int32 oldest live ring row (read only); may be a
+            strided view.
+        num_committed: `[requests]` int32 accepted rows since the checkpoint
             (read only); may be a strided view like `ring_start`.
         slot_indices: `[N]` live state slot of each row (`NULL_BLOCK_ID` skips).
+        ring_indices: Physical D/K/G block IDs, with zero reserved.
+        request_indices: Tracker rows, with -1 for padding.
         cu_seqlens: `[N + 1]` token offsets of the rows.
         out: `[tokens, HV, V]` core output before the gated RMSNorm.
         max_query_len: tokens per row `T` (num_spec + 1, at most 8).
@@ -661,6 +712,12 @@ def gdn_replayssm_verify(
     assert g_cache.shape[1:] == (HV, R) and g_cache.stride()[1:] == (R, 1)
     assert d_cache.dtype == k_cache.dtype and g_cache.dtype == torch.float32
     assert ring_start.dim() == 1 and num_committed.dim() == 1
+    for indices in (ring_indices, request_indices):
+        assert indices.shape == (num_requests,) and indices.is_contiguous()
+        assert indices.dtype in (torch.int32, torch.int64)
+        assert indices.device == state.device
+    assert k_cache.size(0) == g_cache.size(0) == d_cache.size(0)
+    assert ring_start.shape == num_committed.shape
 
     head_tiles = num_requests * HV
     state_fp32 = state.dtype == torch.float32
@@ -678,6 +735,11 @@ def gdn_replayssm_verify(
         ring_start,
         num_committed,
         slot_indices,
+        ring_indices,
+        request_indices,
+        state.size(0),
+        d_cache.size(0),
+        ring_start.size(0),
         cu_seqlens,
         out,
         slot_indices.stride(0),
@@ -749,6 +811,8 @@ def _gdn_replayssm_materialize_kernel(
     ring_start_ptr,
     replay_prefix_len_ptr,
     active_request_indices_ptr,
+    ring_index_ptrs,
+    capacities,
     num_reqs,
     STATE_DTYPE: tl.constexpr,
     RING_DTYPE: tl.constexpr,
@@ -772,11 +836,22 @@ def _gdn_replayssm_materialize_kernel(
     pid_l = tl.program_id(1)
     pid_hv = tl.program_id(2)
     req = tl.load(active_request_indices_ptr + pid_r)
-    if req < 0:
+    if (req < 0) | (req >= num_reqs):
         return
+    ring_indices = tl.load(ring_index_ptrs + pid_l).to(tl.pointer_type(tl.int32))
+    ring_slot = tl.load(ring_indices + req).to(tl.int64)
     src = tl.load(src_slots_ptr + pid_l * MAX_NUM_REQS + req).to(tl.int64)
     dst = tl.load(dst_slots_ptr + pid_l * MAX_NUM_REQS + req).to(tl.int64)
-    if (src == PAD_SLOT_ID) | (dst == PAD_SLOT_ID):
+    num_states = tl.load(capacities + pid_l * 2)
+    num_rings = tl.load(capacities + pid_l * 2 + 1)
+    if (
+        (src <= PAD_SLOT_ID)
+        | (src >= num_states)
+        | (dst <= PAD_SLOT_ID)
+        | (dst >= num_states)
+        | (ring_slot <= PAD_SLOT_ID)
+        | (ring_slot >= num_rings)
+    ):
         return
     NV: tl.constexpr = V // BV
     i_hv = pid_hv // NV
@@ -799,9 +874,9 @@ def _gdn_replayssm_materialize_kernel(
 
     offs = i_hv * V * K + o_k[:, None] + o_v[None, :] * K
     b_h = tl.load(state + src * state_stride + offs).to(tl.float32)
-    d_base = d_cache + src * tl.load(d_cache_slot_strides + pid_l) + i_hv * R * V
-    k_base = k_cache + src * tl.load(k_cache_slot_strides + pid_l) + i_h * R * K
-    g_base = g_cache + src * tl.load(g_cache_slot_strides + pid_l) + i_hv * R
+    d_base = d_cache + ring_slot * tl.load(d_cache_slot_strides + pid_l) + i_hv * R * V
+    k_base = k_cache + ring_slot * tl.load(k_cache_slot_strides + pid_l) + i_h * R * K
+    g_base = g_cache + ring_slot * tl.load(g_cache_slot_strides + pid_l) + i_hv * R
     b_kh = tl.load(
         k_base + rows[:, None] * K + o_k[None, :],
         mask=is_hist[:, None],
@@ -843,6 +918,8 @@ def gdn_replayssm_materialize(
     replay_prefix_len: torch.Tensor,
     active_request_indices: torch.Tensor,
     *,
+    ring_index_ptrs: torch.Tensor,
+    capacities: torch.Tensor,
     num_reqs: int,
     state_dtype: torch.dtype,
     ring_dtype: torch.dtype,
@@ -858,7 +935,7 @@ def gdn_replayssm_materialize(
     The tables hold one base pointer and slot stride (in elements) per layer;
     `src_slots`/`dst_slots` are `[layers, max_num_reqs]`; the first
     `num_reqs` entries of `active_request_indices` select requests (`-1`
-    skips); `replay_prefix_len[req]` rows from `ring_start[req]` are folded.
+    skips). Index each layer's Ring ID vector by the original batch row.
     """
     num_layers, max_num_reqs = src_slots.shape
     if num_reqs == 0 or num_layers == 0:
@@ -880,6 +957,8 @@ def gdn_replayssm_materialize(
         ring_start,
         replay_prefix_len,
         active_request_indices,
+        ring_index_ptrs,
+        capacities,
         num_reqs,
         STATE_DTYPE=_tl_dtype(state_dtype),
         RING_DTYPE=_tl_dtype(ring_dtype),

@@ -1,5 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+from math import prod
+
 import torch
 from transformers import PreTrainedConfig
 
@@ -11,6 +13,7 @@ from vllm.distributed import (
     get_tensor_model_parallel_world_size,
 )
 from vllm.model_executor.custom_op import PluggableLayer
+from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
 from vllm.model_executor.layers.mamba.abstract import MambaBase
 from vllm.model_executor.layers.mamba.mamba_utils import (
     MambaStateDtypeCalculator,
@@ -18,8 +21,85 @@ from vllm.model_executor.layers.mamba.mamba_utils import (
     is_conv_state_dim_first,
 )
 from vllm.model_executor.models.utils import extract_layer_index
+from vllm.v1.attention.backend import AttentionBackend
 from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
-from vllm.v1.kv_cache_interface import MambaSpec
+from vllm.v1.core.single_type_kv_cache_manager import CircularBufferManager
+from vllm.v1.kv_cache_interface import (
+    ComponentSpec,
+    KVCacheLayerConfig,
+    MambaSpec,
+    MultiComponentSpec,
+)
+
+
+class GDNReplayRingSpec(MultiComponentSpec):
+    @property
+    def component_alignment(self) -> int:
+        return 16
+
+
+class GDNReplayRingCache(torch.nn.Module, AttentionLayerBase):
+    """One D/K/G record per resident request, independent of State pages."""
+
+    needs_attn_metadata = False
+    kv_cache: tuple[torch.Tensor, ...]
+    index_row: int
+    batch_indices: torch.Tensor
+    trackers: torch.Tensor
+
+    def __init__(
+        self,
+        prefix: str,
+        shapes: tuple[tuple[int, ...], ...],
+        dtypes: tuple[torch.dtype, ...],
+        vllm_config: VllmConfig,
+    ) -> None:
+        super().__init__()
+        self.parent_name = prefix
+        self.prefix = f"{prefix}.replay_ring"
+        self.shapes = shapes
+        self.dtypes = dtypes
+        self.spec = GDNReplayRingSpec(
+            block_size=1,
+            block_stride_alignment=16,
+            component_specs=tuple(
+                (
+                    name,
+                    ComponentSpec(
+                        block_size=1,
+                        num_heads=shape[0],
+                        state_content_bytes=prod(shape[1:]) * dtype.itemsize,
+                    ),
+                )
+                for name, shape, dtype in zip(
+                    ("d", "k", "g"), shapes, dtypes, strict=True
+                )
+            ),
+        )
+        context = vllm_config.compilation_config.static_forward_context
+        if self.prefix in context:
+            raise ValueError(f"Duplicate layer name: {self.prefix}")
+        context[self.prefix] = self
+
+    def get_attn_backend(self) -> type[AttentionBackend]:
+        from vllm.v1.attention.backends.gdn_attn import GDNAttentionBackend
+
+        return GDNAttentionBackend
+
+    def get_kv_cache_config(self, vllm_config: VllmConfig) -> KVCacheLayerConfig:
+        return CircularBufferManager.layer_config(self.spec)
+
+    def bind_kv_cache(self, kv_cache: torch.Tensor) -> None:
+        parts = self.spec.split(kv_cache)
+        views = []
+        for (name, part), shape, dtype in zip(
+            parts.items(), self.shapes, self.dtypes, strict=True
+        ):
+            if part.data_ptr() % 16 or part.stride(0) % 16:
+                raise ValueError(f"{self.prefix}.{name}: misaligned ring block")
+            # Only split the dense head payload. The slab sets the block stride.
+            views.append(part.squeeze(2).view(dtype).unflatten(-1, shape[1:]))
+        self.kv_cache = tuple(views)
 
 
 class GatedDeltaNetAttention(PluggableLayer, MambaBase):

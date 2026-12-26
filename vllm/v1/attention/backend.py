@@ -493,6 +493,9 @@ class CommonAttentionMetadata:
     this KV cache group, planned by the scheduler. `None` when no row exports
     a checkpoint."""
 
+    replay_indices: torch.Tensor | None = None
+    """GDN request slots (row 0) and physical Ring IDs (one row per group)."""
+
     _num_computed_tokens_cache: torch.Tensor | None = None
     _token_to_req_indices_cache: torch.Tensor | None = None
 

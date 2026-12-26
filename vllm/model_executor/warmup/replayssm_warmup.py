@@ -77,7 +77,9 @@ def _temporary_replayssm_autotune_state(
         if not isinstance(module, MambaBase) or not module.use_replayssm:
             continue
         assert module.replayssm_buffer_len is not None
-        # The ring trackers are the last page state: cleared with the other states.
+        if hasattr(module, "replay_ring"):
+            # GDN lifecycle warmup uses a masked request, without live KV writes.
+            continue
         for tensor in module.kv_cache:
             if tensor.numel():
                 # Overlaid groups may start at the same address with different
@@ -184,7 +186,12 @@ def replayssm_lifecycle_warmup(runner: "GPUModelRunner") -> None:
         device = grouped[0][2].device
         block_size = grouped[0][1].block_size
         query_len = runner.decode_query_len
-        idx_mapping = torch.zeros(1, dtype=torch.int64, device=device)
+        idx_mapping = torch.full(
+            (1,),
+            -1 if context.request_slots else 0,
+            dtype=torch.int32 if context.request_slots else torch.int64,
+            device=device,
+        )
         live_cols = (
             torch.ones(1, dtype=torch.int32, device=device) if prefix_caching else None
         )
