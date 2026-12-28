@@ -2195,6 +2195,12 @@ class Scheduler(SchedulerInterface):
             self.dropped_streaming_updates.append(session)
             return False
 
+        # Re-admission gets a fresh request tracker. Reuse a canonical prefix
+        # and recompute any unmaterialized tail.
+        if self.vllm_config.use_packed_gdn_replay:
+            self._free_request_blocks(session)
+            session.num_computed_tokens = 0
+
         # Keep all output tokens but the final sampled one.
         keep_end = session.num_tokens - 1
         assert keep_end >= session.num_computed_tokens

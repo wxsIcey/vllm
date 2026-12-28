@@ -23,7 +23,7 @@ from tests.v1.core.utils import (
     sliding_window_layer,
     span_bytes,
 )
-from vllm.config import CacheConfig
+from vllm.config import CacheConfig, DeviceConfig, VllmConfig
 from vllm.model_executor.layers.mamba.abstract import MambaBase
 from vllm.utils.math_utils import round_up
 from vllm.utils.torch_utils import get_dtype_size
@@ -216,6 +216,74 @@ def test_replayssm_low_head_packed_alignment(layout):
         state[1].fill_(index)
     for index, state in enumerate((*states[0], *states[1]), start=1):
         assert torch.all(state[1] == index)
+
+
+@pytest.mark.parametrize("layout", [KVCacheLayout.BLNHC, KVCacheLayout.BLHNC])
+def test_gdn_replay_packs_one_strided_ring_per_request(layout):
+    from vllm.model_executor.layers.mamba.gdn.replay_ring import (
+        GDNReplayRing,
+        packed_gdn_block_size,
+    )
+    from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
+
+    config = VllmConfig(device_config=DeviceConfig(device="cpu"))
+    config.scheduler_config.disable_hybrid_kv_cache_manager = False
+    config.cache_config.kv_cache_layout = layout.name
+    config.cache_config.enable_prefix_caching = True
+    config.cache_config.replayssm_buffer_len = 16
+    rings = [
+        GDNReplayRing(config, f"layers.{i}", 8, (16, 128, 128), torch.float32)
+        for i in range(30)
+    ]
+    state = MambaSpec(
+        block_size=64,
+        shapes=((3, 4096), (16, 128, 128)),
+        dtypes=(torch.bfloat16, torch.float32),
+        mamba_type=MambaAttentionBackendEnum.GDN_ATTN,
+    )
+    attn = AttentionSpec(
+        block_size=64, num_kv_heads=1, head_size=256, dtype=torch.bfloat16
+    )
+    names = [f"attn.{i}" for i in range(10)]
+    size = packed_gdn_block_size(
+        {name: full_layer(attn) for name in names},
+        sum(ring.spec.page_size_bytes for ring in rings),
+        state.page_size_bytes,
+        attn.page_size_bytes // attn.block_size,
+        64,
+        16,
+    )
+    assert size == 640
+    layers = {name: full_layer(replace(attn, block_size=size)) for name in names}
+    for i, ring in enumerate(rings):
+        layers[ring.prefix] = ring.get_kv_cache_config(config)
+        layers[f"layers.{i}"] = MambaManager.layer_config(
+            replace(state, block_size=size),
+            enable_prefix_caching=True,
+        )
+
+    groups = get_kv_cache_groups(config, layers)
+    assert sorted(len(group.layer_names) for group in groups) == [6] * 5 + [10, 30]
+    (ring_group,) = (g for g in groups if g.manager_cls is CircularBufferManager)
+    assert not ring_group.prefix_cacheable
+    assert ring_group.block_table_width(config, 32768) == 1
+    assert ring_group.page_size_bytes == 5790 * 1024
+    cache = get_kv_cache_config_from_groups(config, groups, num_blocks=3)
+    assert resolve_kv_cache_block_sizes(cache, config) == (640, 640)
+    pages = allocate_kv_cache(cache, torch.device("cpu"), layout)
+    for i, ring in enumerate(rings):
+        ring.bind_kv_cache(pages[ring.prefix])
+        for j, view in enumerate(ring.kv_cache):
+            assert view.stride(0) * view.element_size() == 6400 * 1024
+            assert view[0].is_contiguous()
+            assert view.data_ptr() % 16 == 0
+            view[1].fill_(3 * i + j + 1)
+    for i, ring in enumerate(rings):
+        raw = pages[ring.prefix]
+        assert raw[1].view(torch.float32).flatten()[0] == 3 * i + 1
+        for j, view in enumerate(ring.kv_cache):
+            assert view[1].eq(3 * i + j + 1).all()
+            assert view[2].eq(0).all()
 
 
 def test_generic_mamba_keeps_unaligned_packed_layout():

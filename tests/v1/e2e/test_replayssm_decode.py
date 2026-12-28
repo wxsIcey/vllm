@@ -562,7 +562,7 @@ def _leave_rings_mid_way(worker) -> None:
             layer._replayssm_ring_start.fill_(
                 vllm_config.cache_config.replayssm_buffer_len // 2
             )
-            for ring in layer.kv_cache[2:5]:
+            for ring in layer.replayssm_buffers[:3]:
                 ring.normal_()
 
 

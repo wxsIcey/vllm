@@ -54,9 +54,10 @@ class _QwenGDNWarmupConfig:
     # (ssm_state, d, k, g) of a ReplaySSM layer; the strides are constexpr.
     replayssm_cache: tuple[torch.Tensor, ...] | None = None
     # (state, d, k, g, ring_start, num_committed) of a ReplaySSM layer that
-    # verifies speculative tokens; the trackers are page-strided views.
+    # verifies speculative tokens with strided tracker views.
     replayssm_verify: tuple[torch.Tensor, ...] | None = None
     replayssm_buffer_len: int = 0
+    packed_replay: bool = False
     # Conv weights as the layer passes them to causal_conv1d_update.
     conv_weight: torch.Tensor | None = None
     conv_bias: torch.Tensor | None = None
@@ -136,7 +137,7 @@ def _qwen_gdn_warmup_config(
         norm = layer.norm
         replayssm_cache = None
         if getattr(layer, "use_replayssm", False):
-            _, _, d_cache, k_cache, g_cache, _ = layer.kv_cache
+            d_cache, k_cache, g_cache, _ = layer.replayssm_buffers
             replayssm_cache = (ssm_state, d_cache, k_cache, g_cache)
 
         return _QwenGDNWarmupConfig(
@@ -161,13 +162,15 @@ def _qwen_gdn_warmup_config(
             replayssm_cache=replayssm_cache,
             replayssm_verify=(
                 (
-                    *layer.kv_cache[1:5],
+                    *replayssm_cache,
                     layer._replayssm_ring_start,
                     layer._replayssm_prev_num_accepted,
                 )
-                if getattr(layer, "use_replayssm_trackers", False)
+                if replayssm_cache is not None
+                and getattr(layer, "use_replayssm_trackers", False)
                 else None
             ),
+            packed_replay=getattr(layer, "packed_replay", False),
             replayssm_buffer_len=int(getattr(layer, "replayssm_buffer_len", 0) or 0),
             conv_weight=layer.conv1d.weight.view(
                 layer.conv1d.weight.size(0), layer.conv1d.weight.size(2)
@@ -407,6 +410,15 @@ def _warm_replayssm_decode_kernel(
 
     assert config.replayssm_cache is not None
     ssm_state, d_cache, k_cache, g_cache = config.replayssm_cache
+    indices = None
+    if config.packed_replay:
+        from vllm.model_executor.layers.mamba.ops.gdn_replayssm import (
+            reset_gdn_replay_cursors,
+        )
+
+        indices = torch.zeros(max_num_reqs, dtype=torch.int32, device=device)
+        if config.replayssm_verify is None:
+            reset_gdn_replay_cursors[(1,)](indices, indices, indices, 1, 1)
     ring_len = d_cache.shape[2]
     # The largest request count per launch config: with one row,
     # `.contiguous()` keeps the packed stride and misses the mixed-batch layout.
@@ -448,6 +460,7 @@ def _warm_replayssm_decode_kernel(
                 ssm_state_indices=torch.zeros(
                     num_reqs, dtype=torch.int32, device=device
                 ),
+                ring_block_indices=indices,
                 write_pos=torch.zeros(num_reqs, dtype=torch.int32, device=device),
                 is_flush=torch.zeros(num_reqs, dtype=torch.int8, device=device),
                 use_qk_l2norm_in_kernel=True,
@@ -473,6 +486,11 @@ def _warm_gdn_replayssm_verify_kernel(
     assert config.replayssm_verify is not None
     state, d_cache, k_cache, g_cache, ring_start, num_committed = (
         config.replayssm_verify
+    )
+    indices = (
+        torch.zeros(max_num_reqs, dtype=torch.int32, device=device)
+        if config.packed_replay
+        else None
     )
     state_fp32 = state.dtype == torch.float32
     tokens_per_req = num_spec_tokens + 1
@@ -525,6 +543,8 @@ def _warm_gdn_replayssm_verify_kernel(
                     (num_tokens, config.hv, config.v), dtype=x_dtype, device=device
                 ),
                 max_query_len=tokens_per_req,
+                request_indices=indices,
+                ring_block_indices=indices,
                 logical_window=config.replayssm_buffer_len,
                 scale=config.k**-0.5,
             )

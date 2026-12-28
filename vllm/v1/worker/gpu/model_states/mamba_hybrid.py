@@ -8,7 +8,7 @@ import numpy as np
 import torch
 import torch.nn as nn
 
-from vllm.config import VllmConfig
+from vllm.config import VllmConfig, get_layers_from_vllm_config
 from vllm.config.compilation import CUDAGraphMode
 from vllm.model_executor.layers.mamba.mamba_utils import MambaStateCopyFuncsByType
 from vllm.triton_utils import tl, triton
@@ -19,6 +19,7 @@ from vllm.v1.attention.backends.short_conv_attn import (
     PleShortConvAttentionMetadataBuilder,
     ShortConvAttentionMetadataBuilder,
 )
+from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
 from vllm.v1.core.sched.output import NewRequestData
 from vllm.v1.kv_cache_interface import KVCacheConfig
 from vllm.v1.worker.gpu.attn_utils import build_attn_metadata
@@ -34,7 +35,10 @@ from vllm.v1.worker.mamba_utils import (
     preprocess_mamba_align_fused_kernel,
     validate_mamba_state_copy_funcs,
 )
-from vllm.v1.worker.replayssm_utils import assign_replayssm_decode_planners
+from vllm.v1.worker.replayssm_utils import (
+    assign_replayssm_decode_planners,
+    prepare_gdn_replay_indices,
+)
 from vllm.v1.worker.utils import AttentionGroup
 
 
@@ -83,6 +87,10 @@ class MambaHybridAttnMetadata(ModelSpecificAttnMetadata):
 class MambaHybridModelState(DefaultModelState):
     """Model state for hybrid attention + Mamba / linear-attention models."""
 
+    _request_replay_trackers: torch.Tensor | None = None
+    _replay_planners: tuple[str, ...] = ()
+    _replay_ring_blocks: torch.Tensor | None = None
+
     def __init__(
         self,
         vllm_config: VllmConfig,
@@ -108,6 +116,17 @@ class MambaHybridModelState(DefaultModelState):
             else None
         )
         self._use_replayssm_trackers = vllm_config.use_replayssm_trackers
+        if vllm_config.use_packed_gdn_replay:
+            from vllm.model_executor.layers.mamba.gdn.replay_ring import GDNReplayRing
+
+            # Profile before grouping with at most one tracker column per layer.
+            layers = get_layers_from_vllm_config(vllm_config, GDNReplayRing)
+            self._request_replay_trackers = torch.zeros(
+                (self.max_num_reqs, len(layers), 2), dtype=torch.int32, device=device
+            )
+            self._replay_indices = torch.empty(
+                (2, self.max_num_reqs), dtype=torch.int32, device=device
+            )
         if self._use_replayssm_trackers:
             self._is_prefilling_gpu = torch.zeros(
                 self.max_num_reqs, dtype=torch.bool, device=self.device
@@ -129,28 +148,54 @@ class MambaHybridModelState(DefaultModelState):
                 self.max_num_reqs, dtype=torch.int32, device=self.device
             )
 
+    def _has_local_prefix_checkpoint(self, req: NewRequestData, state_idx: int) -> bool:
+        alignment = self.cache_config.cache_hit_alignment_tokens
+        if state_idx < 0 or alignment is None or req.num_computed_tokens % alignment:
+            return False
+
+        # Earlier columns may be evicted. Only the last matched column
+        # must hold a checkpoint in every Mamba group.
+        blocks = req.block_ids
+        return self._mamba_ctx is not None and all(
+            gid < len(blocks)
+            and state_idx < len(blocks[gid])
+            and blocks[gid][state_idx] > NULL_BLOCK_ID
+            for gid in self._mamba_ctx.mamba_group_ids
+        )
+
     def add_request(self, req_index: int, new_req_data: NewRequestData) -> None:
+        # A drafter can lower cache_config.block_size below the Mamba block size.
+        state_idx = -1
+        if self.prefix_caching:
+            block_size = self.cache_config.mamba_block_size
+            assert block_size is not None
+            state_idx = (new_req_data.num_computed_tokens - 1) // block_size
+
+        if self._request_replay_trackers is not None:
+            if (
+                new_req_data.num_computed_tokens
+                and not self._has_local_prefix_checkpoint(new_req_data, state_idx)
+            ):
+                raise ValueError("GDN ReplaySSM requires a local prefix checkpoint")
+            self._request_replay_trackers[req_index].zero_()
         super().add_request(req_index, new_req_data)
         # Must reset the speculative acceptance count in this idx which could be stale.
         self.num_accepted_tokens_gpu[req_index].fill_(1)
         if self.prefix_caching:
-            # Seed the running state block from the resumed/prefilled position.
-            # The column is in mamba blocks. cache_config.block_size is the
-            # min over prefix-cacheable groups, so a drafter group with its own
-            # smaller block (e.g. DFlash) pulls it below mamba_block_size.
-            mamba_block_size = self.cache_config.mamba_block_size
-            assert mamba_block_size is not None
-            self._mamba_state_idx_gpu[req_index].fill_(
-                (new_req_data.num_computed_tokens - 1) // mamba_block_size
-            )
+            self._mamba_state_idx_gpu[req_index].fill_(state_idx)
 
     def initialize_kv_cache(
         self, kv_cache_config: KVCacheConfig, block_tables: BlockTables
     ) -> None:
+        if self._request_replay_trackers is not None:
+            layout = self.cache_config.get_resolved_kv_cache_layout()
+            if layout.name not in ("BLNHC", "BLHNC"):
+                raise ValueError("Packed GDN replay requires BLNHC or BLHNC layout")
         if self.cache_config.use_replayssm:
-            assign_replayssm_decode_planners(
+            self._replay_planners = assign_replayssm_decode_planners(
                 kv_cache_config,
                 self.vllm_config.compilation_config.static_forward_context,
+                self._request_replay_trackers,
             )
         if not (self.prefix_caching or self._use_replayssm_trackers):
             return
@@ -367,6 +412,14 @@ class MambaHybridModelState(DefaultModelState):
             rswa_prefix_lens=input_batch.prompt_lens,
             pcp_partitioned=input_batch.pcp is not None,
         )
+        if self._replay_planners:
+            self._replay_ring_blocks = prepare_gdn_replay_indices(
+                self._replay_planners,
+                attn_metadata,
+                input_batch.idx_mapping,
+                self._replay_indices,
+                num_reqs,
+            )
         if self._use_replayssm_trackers:
             self._replayssm_query_start_loc = None
             ctx = self._mamba_ctx
@@ -474,6 +527,7 @@ class MambaHybridModelState(DefaultModelState):
         replayssm.postprocess(
             idx_mapping=idx_mapping,
             query_metadata=query_start_loc,
+            ring_block_indices=self._replay_ring_blocks,
             query_metadata_is_cumulative=True,
             num_computed_tokens=num_computed_tokens,
             num_computed_is_post_step=True,

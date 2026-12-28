@@ -392,8 +392,10 @@ def test_replayssm_standard_decode_gdn_batch_tiers(tier: int, state_dtype: torch
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="Need CUDA device")
 @pytest.mark.parametrize("precision", _PRECISIONS)
+@pytest.mark.parametrize("packed", [False, True])
 def test_replayssm_standard_decode_gdn_per_row_write_pos(
     precision: tuple[torch.dtype, torch.dtype],
+    packed: bool,
 ):
     # Each row is built up to a different prefix length, so when the batch runs
     # together the rows sit at different ring positions. This validates that the
@@ -427,8 +429,9 @@ def test_replayssm_standard_decode_gdn_per_row_write_pos(
     state_packed = state0.clone()
     state_cached = state0.clone()
     cache_dtype = _ring_dtype(state_dtype, act_dtype)
+    num_ring_slots = 2 * num_state_slots if packed else num_state_slots
     d_cache = torch.zeros(
-        num_state_slots,
+        num_ring_slots,
         num_v_heads,
         max_cache_len,
         head_v_dim,
@@ -436,7 +439,7 @@ def test_replayssm_standard_decode_gdn_per_row_write_pos(
         dtype=cache_dtype,
     )
     k_cache = torch.zeros(
-        num_state_slots,
+        num_ring_slots,
         num_q_heads,
         max_cache_len,
         head_k_dim,
@@ -444,7 +447,7 @@ def test_replayssm_standard_decode_gdn_per_row_write_pos(
         dtype=cache_dtype,
     )
     g_cache = torch.zeros(
-        num_state_slots, num_v_heads, max_cache_len, device=device, dtype=torch.float32
+        num_ring_slots, num_v_heads, max_cache_len, device=device, dtype=torch.float32
     )
 
     def decode_step(mixed_qkv, a, b, idx, write_pos):
@@ -483,6 +486,7 @@ def test_replayssm_standard_decode_gdn_per_row_write_pos(
             g_cache=g_cache,
             out=out_c,
             ssm_state_indices=idx,
+            ring_block_indices=num_state_slots + idx if packed else None,
             write_pos=write_pos,
             is_flush=is_flush,
             use_qk_l2norm_in_kernel=True,
@@ -512,3 +516,7 @@ def test_replayssm_standard_decode_gdn_per_row_write_pos(
         mixed_qkv, a, b, ssm_state_indices, prefix_lens
     )
     torch.testing.assert_close(out_cached, out_packed, rtol=o_rtol, atol=o_atol)
+    if packed:
+        for cache in (d_cache, k_cache, g_cache):
+            assert cache[:num_state_slots].count_nonzero() == 0
+            assert cache[num_state_slots:].count_nonzero() > 0

@@ -177,6 +177,9 @@ class GDNAttentionMetadata:
     non_spec_state_indices_tensor: torch.Tensor | None = (
         None  # shape: [batch - num_spec_decodes,]
     )
+    # In decode order (verify rows only for mixed speculative batches).
+    replay_request_indices: torch.Tensor | None = None
+    replay_ring_block_indices: torch.Tensor | None = None
     spec_sequence_masks: torch.Tensor | None = None  # shape: [batch,]
     spec_sequence_masks_cpu: torch.Tensor | None = None  # shape: [batch,]
     spec_token_indx: torch.Tensor | None = None
@@ -240,6 +243,7 @@ class GDNAttentionMetadataBuilder(AttentionMetadataBuilder[GDNAttentionMetadata]
     ):
         super().__init__(kv_cache_spec, layer_names, vllm_config, device)
         self.num_speculative_blocks = get_mamba_num_speculative_blocks(vllm_config)
+        self.packed_replay = vllm_config.use_packed_gdn_replay
         self.checkpoint_alignment = get_kv_cache_checkpoint_alignment(vllm_config)
         self.compilation_config = vllm_config.compilation_config
         self.speculative_config = vllm_config.speculative_config
@@ -305,8 +309,9 @@ class GDNAttentionMetadataBuilder(AttentionMetadataBuilder[GDNAttentionMetadata]
                 self.compilation_config.max_cudagraph_capture_size,
             )
 
+        self.num_state_columns = 1 if self.packed_replay else self.num_spec + 1
         self.spec_state_indices_tensor: torch.Tensor = torch.empty(
-            (self.decode_cudagraph_max_bs, self.num_spec + 1),
+            (self.decode_cudagraph_max_bs, self.num_state_columns),
             dtype=torch.int32,
             device=device,
         )
@@ -495,7 +500,11 @@ class GDNAttentionMetadataBuilder(AttentionMetadataBuilder[GDNAttentionMetadata]
             )
             # Capture batches also have seq_len == query_len, but are not
             # prefills.
-            if m.is_prefilling is not None:
+            if self.packed_replay and self.use_spec_decode:
+                # Without verify rows the runner clears all request trackers.
+                # Even one-token prefill tails must write canonical state.
+                no_prior_state = query_lens_cpu > 0
+            elif m.is_prefilling is not None:
                 no_prior_state &= m.is_prefilling
             else:
                 no_prior_state = torch.zeros_like(no_prior_state)
@@ -574,7 +583,7 @@ class GDNAttentionMetadataBuilder(AttentionMetadataBuilder[GDNAttentionMetadata]
                 # Padded sequences trail the spec decodes, so slice them off
                 # rather than gather with the host mask (an H2D copy + a kernel).
                 spec_state_indices_tensor = block_table_tensor[
-                    :num_spec_decodes, : self.num_spec + 1
+                    :num_spec_decodes, : self.num_state_columns
                 ]
                 non_spec_state_indices_tensor = None
                 # Padded sequences are always at the back, so the first
@@ -598,7 +607,7 @@ class GDNAttentionMetadataBuilder(AttentionMetadataBuilder[GDNAttentionMetadata]
                 # Contiguous like the masked gather: the CUDA MTP kernel
                 # requires it.
                 spec_state_indices_tensor = block_table_tensor[
-                    :num_spec_decodes, : self.num_spec + 1
+                    :num_spec_decodes, : self.num_state_columns
                 ].contiguous()
                 non_spec_state_indices_tensor = block_table_tensor[num_spec_decodes:, 0]
                 spec_query_start_loc = query_start_loc[: num_spec_decodes + 1]
@@ -621,7 +630,7 @@ class GDNAttentionMetadataBuilder(AttentionMetadataBuilder[GDNAttentionMetadata]
                 spec_token_indx = index[num_non_spec_tokens:]
 
                 spec_state_indices_tensor = block_table_tensor[
-                    spec_sequence_masks_cpu, : self.num_spec + 1
+                    spec_sequence_masks_cpu, : self.num_state_columns
                 ]
                 non_spec_state_indices_tensor = block_table_tensor[
                     non_spec_sequence_masks_cpu, 0
@@ -974,14 +983,14 @@ class GDNAttentionMetadataBuilder(AttentionMetadataBuilder[GDNAttentionMetadata]
                 prefill_indices = non_spec_indices[m.num_decodes :]
         elif m.num_prefills == 0:
             # Same as build(): padded sequences trail the spec decodes.
-            spec_indices = blk_table[: m.num_spec_decodes, : self.num_spec + 1]
+            spec_indices = blk_table[: m.num_spec_decodes, : self.num_state_columns]
         elif m.is_spec_prefix_contiguous:
             spec_indices = blk_table[
-                : m.num_spec_decodes, : self.num_spec + 1
+                : m.num_spec_decodes, : self.num_state_columns
             ].contiguous()
             non_spec_indices = prefill_indices = blk_table[m.num_spec_decodes :, 0]
         else:
-            spec_indices = blk_table[masks, : self.num_spec + 1]
+            spec_indices = blk_table[masks, : self.num_state_columns]
             non_spec_indices = prefill_indices = blk_table[~masks, 0]
 
         if self._stage_spec_decode(
@@ -1004,8 +1013,15 @@ class GDNAttentionMetadataBuilder(AttentionMetadataBuilder[GDNAttentionMetadata]
             non_spec_indices = self.non_spec_state_indices_tensor[:batch_size]
             non_spec_indices[m.num_decodes :].fill_(NULL_BLOCK_ID)
 
+        # Interleaved groups have independent writers and decode plans.
+        write_pos, is_flush = m.write_pos_d, m.is_flush_d
+        if self.packed_replay and write_pos is not None:
+            write_pos = self.decode_write_pos_d[: len(write_pos)]
+            is_flush = self.decode_is_flush_d[: len(write_pos)]
         return replace(
             m,
+            write_pos_d=write_pos,
+            is_flush_d=is_flush,
             spec_state_indices_tensor=spec_indices,
             non_spec_state_indices_tensor=non_spec_indices,
             prefill_state_indices=prefill_indices,

@@ -38,6 +38,7 @@ logger = init_logger(__name__)
 def _plan_replayssm_decode_kernel(
     ring_pos,
     state_batch_indices,
+    request_indices,
     seq_lens,
     write_pos,
     is_flush,
@@ -57,7 +58,10 @@ def _plan_replayssm_decode_kernel(
         mask=mask,
         other=pad_slot_id,
     )
-    valid = mask & (slots != pad_slot_id) & (slots >= 0) & (slots < num_states)
+    valid = mask & (slots != pad_slot_id) & (slots >= 0)
+    if request_indices is not None:
+        slots = tl.load(request_indices + rows, mask=mask, other=-1)
+    valid = valid & (slots >= 0) & (slots < num_states)
     # In-page trackers have page-sized strides: index in 64 bits.
     ring_pos_rows = ring_pos + slots.to(tl.int64) * ring_pos_stride
     pos = tl.load(ring_pos_rows, mask=valid, other=0)
@@ -86,15 +90,14 @@ def plan_replayssm_decode(
     seq_lens: torch.Tensor | None = None,
     align_block_size: int = 0,
     pad_slot_id: int = NULL_BLOCK_ID,
+    request_indices: torch.Tensor | None = None,
 ) -> None:
     """Plan one Triton ReplaySSM standard-decode step on the GPU.
 
-    `ring_pos[slot]` counts the tokens buffered since the slot's last
-    full-state write; it may be a strided view (the in-page ring trackers).
-    For each decode row this writes the step's
-    `write_pos`/`is_flush` (read by every layer of the cache group) and
-    advances the slot's counter, so the runner supplies no ring metadata.
-    Prefill resets the counters in the same layer.
+    `ring_pos[slot]` counts tokens buffered since the last full-state write.
+    GDN indexes it by request via `request_indices`. Mamba2 uses the state page.
+    One layer advances the counters and writes `write_pos` and `is_flush`
+    for the group. The same layer resets the counters on prefill.
 
     With `align_block_size` > 0 (prefix caching, see
     `get_replayssm_align_block_size`), the ring restarts at the first step of
@@ -106,6 +109,11 @@ def plan_replayssm_decode(
     n_rows = state_batch_indices.numel()
     if n_rows == 0:
         return
+    if request_indices is not None:
+        assert request_indices.ndim == 1 and request_indices.numel() >= n_rows
+        assert request_indices.is_contiguous()
+        assert request_indices.dtype in (torch.int32, torch.int64)
+        assert request_indices.device == ring_pos.device
     assert write_pos.numel() >= n_rows and is_flush.numel() >= n_rows
     if align_block_size > 0:
         assert seq_lens is not None and seq_lens.numel() >= n_rows
@@ -113,6 +121,7 @@ def plan_replayssm_decode(
     _plan_replayssm_decode_kernel[(triton.cdiv(n_rows, block),)](
         ring_pos,
         state_batch_indices,
+        request_indices,
         seq_lens if align_block_size > 0 else state_batch_indices,
         write_pos,
         is_flush,
