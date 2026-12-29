@@ -1055,10 +1055,7 @@ def test_replay_groups_preserve_placement_and_own_one_block_per_request(layout):
 @pytest.mark.parametrize("layout", ["LBNHC", "LBHNC"])
 def test_replay_page_preserves_layer_stride_and_separates_members(layout):
     from vllm.model_executor.layers.mamba.replay_ring import ReplayRing
-    from vllm.v1.core.kv_cache_planning import (
-        DefaultKVCacheConfigBuilder,
-        get_kv_cache_groups_from_builder,
-    )
+    from vllm.v1.core.kv_cache_planning import get_global_kv_cache_groups
 
     config = _mock_vllm_config(layout)
     config.use_request_replay = True
@@ -1079,9 +1076,10 @@ def test_replay_page_preserves_layer_stride_and_separates_members(layout):
     ]
     layers = {r.prefix: r.get_kv_cache_config(config) for r in rings}
     layers.update({n: full_layer(_full()) for n in ("attn0", "attn1")})
-    groups = get_kv_cache_groups_from_builder(
-        DefaultKVCacheConfigBuilder(), config, layers
-    )
+    workers = [layers, layers.copy()]
+    groups = get_global_kv_cache_groups(config, workers)
+    for worker in workers:
+        assert {n for group in groups for n in group.layer_names} == worker.keys()
     pages = {n: layers[n] for group in groups[1:] for n in group.layer_names}
     assert [len(g.layer_names) for g in groups] == [2, 2, 1]
     after = get_kv_cache_config_from_groups(config, groups, NUM_BLOCKS)

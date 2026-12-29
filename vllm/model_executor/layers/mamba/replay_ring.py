@@ -99,6 +99,19 @@ def pack_replay_pages(
     return pages
 
 
+def bind_worker_pages(
+    workers: list[dict[str, KVCacheLayerConfig]],
+    merged: dict[str, KVCacheLayerConfig],
+) -> None:
+    """Use the same virtual layer partition for per-stage capacity planning."""
+    for name, config in merged.items():
+        if isinstance(config.spec, ReplayPageSpec):
+            for worker in workers:
+                for member in config.spec.components:
+                    del worker[member]
+                worker[name] = config
+
+
 def append_replay_groups(
     groups: list[KVCacheGroup], rings: dict[str, KVCacheLayerConfig], block_bytes: int
 ) -> None:
