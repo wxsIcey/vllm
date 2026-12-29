@@ -757,7 +757,9 @@ def prepare_replay_indices(
             continue
         ring_blocks = metadata[name]
         assert ring_blocks.is_contiguous() and len(ring_blocks) >= len(idx_mapping)
-        spec_mask = state.spec_sequence_masks if state.num_prefills else None
+        spec_mask = (
+            getattr(state, "spec_sequence_masks", None) if state.num_prefills else None
+        )
         _stage_replay_indices[(1,)](
             idx_mapping,
             ring_blocks,

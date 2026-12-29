@@ -723,20 +723,32 @@ class VllmConfig:
 
     @property
     def use_request_replay(self) -> bool:
-        return (
-            self.use_replayssm_trackers
-            and self.model_config is not None
-            and self.model_config.architecture
-            in (
-                "Glm5NextForCausalLM",
-                "Glm5NextForConditionalGeneration",
-                "Qwen3_5MoeForCausalLM",
-                "Qwen3_5MoeForConditionalGeneration",
-                "Qwen4ExpForCausalLM",
-                "Qwen4ExpForConditionalGeneration",
+        if not self.use_replayssm_trackers or self.model_config is None:
+            return False
+        arch = self.model_config.architecture
+        if arch == "NemotronHForCausalLM":
+            supported = (
+                self.use_flashinfer_replayssm
+                and self.cache_config.mamba_ssm_cache_dtype == "float16"
+                and isinstance(self.additional_config, dict)
+                and self.additional_config.get("flashinfer_split_replay_slots", False)
             )
+        else:
+            supported = (
+                self.mamba_config.backend == MambaBackendEnum.TRITON
+                and arch
+                in (
+                    "Glm5NextForCausalLM",
+                    "Glm5NextForConditionalGeneration",
+                    "Qwen3_5MoeForCausalLM",
+                    "Qwen3_5MoeForConditionalGeneration",
+                    "Qwen4ExpForCausalLM",
+                    "Qwen4ExpForConditionalGeneration",
+                )
+            )
+        return (
+            supported
             and current_platform.is_cuda()
-            and self.mamba_config.backend == MambaBackendEnum.TRITON
             and not self.scheduler_config.disable_hybrid_kv_cache_manager
             and self.parallel_config.pipeline_parallel_size == 1
             and self.parallel_config.max_dcp_size == 1
